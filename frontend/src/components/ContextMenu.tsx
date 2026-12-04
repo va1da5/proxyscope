@@ -1,0 +1,115 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Swatches } from './Highlight'
+import type { HighlightColor } from '../highlight'
+
+export interface MenuItem {
+  label: string
+  onSelect: () => void
+  danger?: boolean
+  separatorBefore?: boolean
+  disabled?: boolean
+  title?: string
+  /** Right-aligned hint, e.g. a keyboard shortcut. */
+  hint?: string
+}
+
+/** A labelled row of highlight color buttons. */
+export interface SwatchRow {
+  type: 'swatches'
+  label: string
+  current?: string
+  onPick: (color: HighlightColor | '') => void
+  separatorBefore?: boolean
+}
+
+export type MenuEntry = MenuItem | SwatchRow
+
+interface Props {
+  x: number
+  y: number
+  items: MenuEntry[]
+  onClose: () => void
+}
+
+/** A small positioned menu that closes on outside click, Escape or scroll. */
+export function ContextMenu({ x, y, items, onClose }: Props) {
+  const ref = useRef<HTMLDivElement>(null)
+  const [pos, setPos] = useState({ left: x, top: y })
+
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!el) return
+    const r = el.getBoundingClientRect()
+    setPos({
+      left: Math.max(4, Math.min(x, window.innerWidth - r.width - 4)),
+      top: Math.max(4, Math.min(y, window.innerHeight - r.height - 4)),
+    })
+    el.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()
+  }, [x, y])
+
+  useEffect(() => {
+    const close = (e: Event) => {
+      if (e instanceof KeyboardEvent && e.key !== 'Escape') return
+      if (e.type === 'mousedown' && ref.current?.contains(e.target as Node)) return
+      onClose()
+    }
+    window.addEventListener('mousedown', close)
+    window.addEventListener('keydown', close)
+    window.addEventListener('blur', close)
+    window.addEventListener('resize', close)
+    return () => {
+      window.removeEventListener('mousedown', close)
+      window.removeEventListener('keydown', close)
+      window.removeEventListener('blur', close)
+      window.removeEventListener('resize', close)
+    }
+  }, [onClose])
+
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+    e.preventDefault()
+    const buttons = [...(ref.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])]
+    const i = buttons.indexOf(document.activeElement as HTMLButtonElement)
+    const next = e.key === 'ArrowDown' ? (i + 1) % buttons.length : (i - 1 + buttons.length) % buttons.length
+    buttons[next]?.focus()
+  }
+
+  return (
+    <div ref={ref} className="ctx-menu" role="menu" style={pos} onKeyDown={onKeyDown}>
+      {items.map((it, i) =>
+        'type' in it ? (
+          <div key={i}>
+            {it.separatorBefore && <div className="ctx-sep" role="separator" />}
+            <div className="ctx-swatches">
+              <span className="muted small">{it.label}</span>
+              <Swatches
+                current={it.current}
+                onPick={(c) => {
+                  onClose()
+                  it.onPick(c)
+                }}
+              />
+            </div>
+          </div>
+        ) : (
+        <div key={i}>
+          {it.separatorBefore && <div className="ctx-sep" role="separator" />}
+          <button
+            role="menuitem"
+            className={it.danger ? 'danger' : ''}
+            disabled={it.disabled}
+            title={it.title}
+            onClick={() => {
+              onClose()
+              it.onSelect()
+            }}
+          >
+            {it.label}
+            {it.hint && <span className="ctx-hint">{it.hint}</span>}
+          </button>
+        </div>
+        ),
+      )}
+    </div>
+  )
+}

@@ -1,0 +1,928 @@
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { api, emptyFilter, matches, searchRegExp } from './api'
+import type { Filter, InterceptState, Scope, SessionInfo, Status, Summary, RecorderStats } from './api'
+import { ExchangeList } from './components/ExchangeList'
+import type { SelectMods } from './components/ExchangeList'
+import { HighlightFilter, NoteDialog } from './components/Highlight'
+import type { HighlightColor, MarkPatch } from './highlight'
+import { DetailPane } from './components/DetailPane'
+import { ModulesPanel, SetupPanel } from './components/Panels'
+import { CaptureRulesPanel } from './components/CaptureRulesPanel'
+import { ScopePanel } from './components/ScopePanel'
+import { ContextMenu } from './components/ContextMenu'
+import { ServerDownDialog } from './components/ServerDown'
+import type { MenuEntry } from './components/ContextMenu'
+import { scopeActionsFor, scopeActive, withPattern } from './scope'
+import { repeaterStore } from './repeater/store'
+
+const RepeaterView = lazy(() => import('./repeater/RepeaterView'))
+const InterceptView = lazy(() => import('./intercept/InterceptView'))
+const AnalyticsView = lazy(() => import('./analytics/AnalyticsView'))
+const DecoderView = lazy(() => import('./decoder/DecoderView'))
+const SecurityView = lazy(() => import('./security/SecurityView'))
+import type { ScopeAction, ScopeTarget } from './scope'
+import { formatBytes } from './format'
+import { SelectionDecoder } from './decoder/SelectionDecoder'
+import type { DecoderStep } from './decoder/SelectionDecoder'
+import { loadSort, nextSort, saveSort, sortItems } from './sort'
+import type { Sort, SortKey } from './sort'
+
+const LIVE = 'live'
+
+function loadSplit(): number {
+  try {
+    const v = Number(localStorage.getItem('ps.split'))
+    if (v > 0.15 && v < 0.85) return v
+  } catch {
+    /* storage unavailable */
+  }
+  return 0.5
+}
+
+function useDebounced<T>(value: T, ms: number): T {
+  const [v, setV] = useState(value)
+  useEffect(() => {
+    const t = setTimeout(() => setV(value), ms)
+    return () => clearTimeout(t)
+  }, [value, ms])
+  return v
+}
+
+export default function App() {
+  const [status, setStatus] = useState<Status | null>(null)
+  const [stats, setStats] = useState<{
+    recorder?: RecorderStats
+    liveCount?: number
+    liveSize?: number
+    ignored?: number
+    outOfScope?: number
+  }>({})
+  const [scope, setScope] = useState<Scope | null>(null)
+  const [mode, setMode] = useState<'traffic' | 'intercept' | 'repeater' | 'analytics' | 'security' | 'decoder'>('traffic')
+  const [decoderSeed, setDecoderSeed] = useState<{ input: string; steps: DecoderStep[]; n: number }>()
+  const [icpt, setIcpt] = useState<InterceptState | null>(null)
+  const [menu, setMenu] = useState<{
+    x: number
+    y: number
+    target: ScopeTarget & { id?: number }
+    /** Set for the traffic list's row menu: the entries highlight actions apply to. */
+    marks?: { ids: number[]; current?: string; note: string }
+  } | null>(null)
+  const [noteEdit, setNoteEdit] = useState<{ ids: number[]; initial: string } | null>(null)
+  const [toast, setToast] = useState<{ message: string; undo?: Scope } | null>(null)
+  const [liveId, setLiveId] = useState<string>('')
+  const [sessions, setSessions] = useState<SessionInfo[]>([])
+  const [view, setView] = useState<string>(LIVE)
+  const [filter, setFilter] = useState<Filter>(emptyFilter)
+  const debFilter = useDebounced(filter, 250)
+  const badRegex = filter.regex && !!filter.q && !searchRegExp(filter)
+  const searchHL = useMemo(() => searchRegExp(debFilter, 'gi'), [debFilter])
+  const [items, setItems] = useState<Summary[]>([])
+  const [loaded, setLoaded] = useState<{ key: string; error: string }>({ key: '', error: '' })
+  const [error, setError] = useState('')
+  const [selected, setSelected] = useState<number | null>(null)
+  // Multi-selection for highlighting; always contains `selected` when set.
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<number>>(() => new Set())
+  const anchorRef = useRef<number | null>(null)
+  const selectOnly = useCallback((id: number | null) => {
+    setSelected(id)
+    setSelectedIds(id === null ? new Set() : new Set([id]))
+    anchorRef.current = id
+  }, [])
+  const [framesVersion, setFramesVersion] = useState(0)
+  const [paused, setPaused] = useState(false)
+  const [missed, setMissed] = useState(0)
+  const [autoScroll, setAutoScroll] = useState(true)
+  const [connected, setConnected] = useState(false)
+  const [serverDown, setServerDown] = useState(false)
+  const [panel, setPanel] = useState<'' | 'modules' | 'setup' | 'capture' | 'scope'>('')
+  const [ignoreSeed, setIgnoreSeed] = useState<string | undefined>()
+  const openCaptureRules = useCallback((seed?: string) => {
+    setIgnoreSeed(seed)
+    setPanel('capture')
+  }, [])
+  const [modulesVersion, setModulesVersion] = useState(0)
+  const [split, setSplit] = useState(loadSplit)
+  const [reloadKey, setReloadKey] = useState(0)
+  const [sort, setSort] = useState<Sort | null>(loadSort)
+  const sorted = useMemo(() => sortItems(items, sort), [items, sort])
+  const onSort = useCallback((key: SortKey) => {
+    setSort((cur) => {
+      const next = nextSort(cur, key)
+      saveSort(next)
+      return next
+    })
+  }, [])
+
+  const indexRef = useRef(new Map<number, number>())
+  const pendingRef = useRef<Summary[]>([])
+  const rafRef = useRef(0)
+  const stateRef = useRef({ view, filter: debFilter, paused, selected, liveId, selectedIds, items, sorted })
+  useEffect(() => {
+    stateRef.current = { view, filter: debFilter, paused, selected, liveId, selectedIds, items, sorted }
+  }, [view, debFilter, paused, selected, liveId, selectedIds, items, sorted])
+  const fileInput = useRef<HTMLInputElement>(null)
+  const mainRef = useRef<HTMLDivElement>(null)
+
+  const refreshSessions = useCallback(() => {
+    api.sessions().then(setSessions).catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    api.status().then((s) => {
+      setStatus(s)
+      if (s.live) setLiveId(s.live)
+    }).catch((e) => setError(String(e.message ?? e)))
+    refreshSessions()
+    api.scope().then(setScope).catch(() => {})
+    api.intercept().then(setIcpt).catch(() => {})
+  }, [refreshSessions])
+
+  // Auto-dismiss toasts.
+  useEffect(() => {
+    if (!toast) return
+    const t = setTimeout(() => setToast(null), 8000)
+    return () => clearTimeout(t)
+  }, [toast])
+
+  const scopeChanged = useCallback((next: Scope) => {
+    setScope(next)
+    // Re-evaluate the "in scope only" view against the new rules.
+    if (stateRef.current.filter.scope) setReloadKey((k) => k + 1)
+  }, [])
+
+  const applyScopeAction = useCallback(
+    async (a: ScopeAction) => {
+      try {
+        const prev = await api.scope()
+        if (prev[a.list].includes(a.pattern)) {
+          setToast({ message: `${a.pattern} is already in the ${a.list} list.` })
+          return
+        }
+        const next = await api.setScope(withPattern(prev, a.list, a.pattern))
+        scopeChanged(next)
+        const narrowing = a.list === 'include' && prev.include.length === 0
+        setToast({
+          message:
+            a.list === 'include'
+              ? narrowing
+                ? `Scope now only includes ${a.pattern}. Other traffic is no longer recorded.`
+                : `Added ${a.pattern} to the scope.`
+              : `Excluded ${a.pattern} from the scope.`,
+          undo: { include: prev.include, exclude: prev.exclude },
+        })
+      } catch (e) {
+        setError(String((e as Error).message))
+      }
+    },
+    [scopeChanged],
+  )
+
+  const undoScope = async (prev: Scope) => {
+    setToast(null)
+    try {
+      scopeChanged(await api.setScope(prev))
+    } catch (e) {
+      setError(String((e as Error).message))
+    }
+  }
+
+  const openScopeMenu = useCallback(
+    (target: ScopeTarget & { id?: number }, x: number, y: number) =>
+      setMenu({ x, y, target: { kind: target.kind, url: target.url, id: target.id } }),
+    [],
+  )
+
+  const openRepeat = useCallback(async (id: number) => {
+    try {
+      const d = await api.detail(stateRef.current.view, id)
+      repeaterStore.openFromDetail(d)
+      setMode('repeater')
+    } catch (e) {
+      setError(`Could not open request in the repeater: ${(e as Error).message}`)
+    }
+  }, [])
+
+  const openExchange = useCallback(
+    (id: number) => {
+      setMode('traffic')
+      setPaused(false)
+      setView(LIVE)
+      selectOnly(id)
+    },
+    [selectOnly],
+  )
+
+  const onRowSelect = useCallback(
+    (id: number, { range, toggle }: SelectMods) => {
+      const st = stateRef.current
+      const anchor = anchorRef.current
+      if (range && anchor !== null) {
+        const a = st.sorted.findIndex((s) => s.id === anchor)
+        const b = st.sorted.findIndex((s) => s.id === id)
+        if (a >= 0 && b >= 0) {
+          const ids = st.sorted.slice(Math.min(a, b), Math.max(a, b) + 1).map((s) => s.id)
+          setSelectedIds(toggle ? new Set([...st.selectedIds, ...ids]) : new Set(ids))
+          setSelected(id) // the anchor stays put so the range can be adjusted
+          return
+        }
+      }
+      if (toggle) {
+        const next = new Set(st.selectedIds)
+        if (st.selected !== null) next.add(st.selected)
+        if (next.has(id)) {
+          next.delete(id)
+          if (st.selected === id) setSelected([...next].pop() ?? null)
+        } else {
+          next.add(id)
+          setSelected(id)
+        }
+        setSelectedIds(next)
+        anchorRef.current = id
+        return
+      }
+      selectOnly(id)
+    },
+    [selectOnly],
+  )
+
+  const selectAll = useCallback(() => {
+    const st = stateRef.current
+    setSelectedIds(new Set(st.sorted.map((s) => s.id)))
+    if (st.selected === null && st.sorted.length) setSelected(st.sorted[0].id)
+  }, [])
+
+  /** Replaces summaries already in the list (never adds rows). */
+  const mergeItems = useCallback((updated: Summary[]) => {
+    if (!updated.length) return
+    setItems((prev) => {
+      let next: Summary[] | null = null
+      for (const s of updated) {
+        const i = indexRef.current.get(s.id)
+        if (i === undefined || prev[i]?.id !== s.id) continue
+        if (!next) next = prev.slice()
+        next[i] = s
+      }
+      return next ?? prev
+    })
+  }, [])
+
+  const applyMark = useCallback(
+    async (ids: number[], patch: MarkPatch): Promise<Summary[]> => {
+      if (!ids.length) return []
+      try {
+        const res = await api.setMarks(stateRef.current.view, ids, patch)
+        mergeItems(res.items)
+        return res.items
+      } catch (e) {
+        setError(`Could not update the highlight: ${(e as Error).message}`)
+        return []
+      }
+    },
+    [mergeItems],
+  )
+
+  const selectionIds = useCallback((): number[] => {
+    const st = stateRef.current
+    if (st.selectedIds.size) return [...st.selectedIds]
+    return st.selected !== null ? [st.selected] : []
+  }, [])
+
+  const onHighlightKey = useCallback(
+    (color: HighlightColor | '') => void applyMark(selectionIds(), { color }),
+    [applyMark, selectionIds],
+  )
+
+  const openRowMenu = useCallback((s: Summary, x: number, y: number) => {
+    const st = stateRef.current
+    // A right-click outside the selection acts on that row only.
+    const ids = st.selectedIds.has(s.id) ? [...st.selectedIds] : [s.id]
+    const want = new Set(ids)
+    const marked = st.items.filter((it) => want.has(it.id))
+    const colors = new Set(marked.map((it) => it.highlight ?? ''))
+    const notes = new Set(marked.map((it) => it.note ?? ''))
+    setMenu({
+      x,
+      y,
+      target: { kind: s.kind, url: s.url, id: s.id },
+      marks: {
+        ids,
+        current: colors.size === 1 ? [...colors][0] || undefined : undefined,
+        note: notes.size === 1 ? [...notes][0] : '',
+      },
+    })
+  }, [])
+
+  const menuActions = menu ? scopeActionsFor(menu.target) : []
+  const repeatable = !!menu && menu.target.kind === 'http' && menu.target.id !== undefined
+  const marks = menu?.marks
+  const menuItems: MenuEntry[] = menu
+    ? [
+        {
+          label: 'Repeat…',
+          onSelect: () => openRepeat(menu.target.id!),
+          disabled: !repeatable || (marks !== undefined && marks.ids.length > 1),
+          title: repeatable ? 'Open this request as a script in the repeater' : 'Only HTTP requests can be repeated',
+        },
+        ...(marks
+          ? [
+              {
+                type: 'swatches' as const,
+                label: marks.ids.length > 1 ? `Highlight ${marks.ids.length} entries` : 'Highlight',
+                current: marks.current,
+                onPick: (c: HighlightColor | '') => applyMark(marks.ids, { color: c }),
+                separatorBefore: true,
+              },
+              {
+                label: marks.note ? 'Edit note…' : 'Add note…',
+                onSelect: () => setNoteEdit({ ids: marks.ids, initial: marks.note }),
+              },
+            ]
+          : []),
+        ...menuActions.map((a, i) => ({
+          label: a.label,
+          onSelect: () => applyScopeAction(a),
+          danger: a.list === 'exclude',
+          separatorBefore: i === 0 || (a.list === 'exclude' && menuActions[i - 1].list === 'include'),
+        })),
+        { label: 'Edit scope…', onSelect: () => setPanel('scope'), separatorBefore: menuActions.length > 0 },
+        {
+          label: 'Copy URL',
+          onSelect: () => {
+            navigator.clipboard.writeText(menu.target.url).catch(() => {})
+          },
+        },
+      ]
+    : []
+
+  // Load the list whenever the session or filter changes.
+  const queryKey = JSON.stringify([view, debFilter, reloadKey])
+  useEffect(() => {
+    const ac = new AbortController()
+    pendingRef.current = []
+    api
+      .exchanges(view, debFilter, ac.signal)
+      .then((res) => {
+        const idx = new Map<number, number>()
+        res.items.forEach((s, i) => idx.set(s.id, i))
+        indexRef.current = idx
+        setItems(res.items)
+        // Drop selected rows the new list no longer shows (keep the focused one).
+        setSelectedIds((prev) => {
+          const keep = [...prev].filter((id) => idx.has(id) || id === stateRef.current.selected)
+          return keep.length === prev.size ? prev : new Set(keep)
+        })
+        setMissed(0)
+        setLoaded({ key: queryKey, error: '' })
+      })
+      .catch((e) => {
+        if (ac.signal.aborted) return
+        setItems([])
+        setLoaded({ key: queryKey, error: String(e.message ?? e) })
+      })
+    return () => ac.abort()
+  }, [view, debFilter, reloadKey, queryKey])
+  const loading = loaded.key !== queryKey
+  // Includes the debounce wait, so feedback starts on the first keystroke.
+  const searching = loading || filter !== debFilter
+  const shownError = error || (loaded.key === queryKey ? loaded.error : '')
+
+  const flush = useCallback(() => {
+    rafRef.current = 0
+    const batch = pendingRef.current
+    pendingRef.current = []
+    if (!batch.length) return
+    const { filter, selected, view, liveId } = stateRef.current
+    // Saved captures never grow; only live views take new rows.
+    const canAppend = view === LIVE || view === liveId
+    let framesChanged = false
+    setItems((prev) => {
+      let next: Summary[] | null = null
+      const idx = indexRef.current
+      for (const s of batch) {
+        const i = idx.get(s.id)
+        if (i !== undefined) {
+          if (!next) next = prev.slice()
+          next[i] = s
+        } else if (canAppend && matches(s, filter)) {
+          if (!next) next = prev.slice()
+          idx.set(s.id, next.length)
+          next.push(s)
+        }
+        if (s.id === selected && s.kind === 'websocket') framesChanged = true
+      }
+      return next ?? prev
+    })
+    if (framesChanged) setFramesVersion((v) => v + 1)
+  }, [])
+
+  // Live event stream.
+  useEffect(() => {
+    const es = new EventSource('/api/events')
+    let down = false
+    let probe: ReturnType<typeof setTimeout> | undefined
+    es.onopen = () => {
+      clearTimeout(probe)
+      setConnected(true)
+      if (!down) return
+      // Back after an outage: everything loaded before may be stale (the server may have restarted).
+      down = false
+      setServerDown(false)
+      api.status().then(setStatus).catch(() => {})
+      refreshSessions()
+      api.scope().then(setScope).catch(() => {})
+      api.intercept().then(setIcpt).catch(() => {})
+      setReloadKey((k) => k + 1)
+    }
+    es.onerror = () => {
+      setConnected(false)
+      if (down || probe) return
+      // A blip (or the stream being recycled) shouldn't raise the dialog: wait, then ask the server directly.
+      probe = setTimeout(() => {
+        probe = undefined
+        fetch('/api/status', { cache: 'no-store' })
+          .then((r) => r.ok || Promise.reject())
+          .catch(() => {
+            if (es.readyState === EventSource.OPEN) return
+            down = true
+            setServerDown(true)
+          })
+      }, 1500)
+    }
+    es.addEventListener('hello', (e) => {
+      const d = JSON.parse((e as MessageEvent).data)
+      setLiveId(d.live)
+    })
+    es.addEventListener('stats', (e) => {
+      const d = JSON.parse((e as MessageEvent).data)
+      setStats(d)
+      if (d.live) setLiveId(d.live)
+    })
+    es.addEventListener('exchanges', (e) => {
+      const d = JSON.parse((e as MessageEvent).data) as { session: string; items: Summary[] }
+      const st = stateRef.current
+      // Highlight changes are broadcast for saved captures too.
+      if (st.view === LIVE ? st.liveId !== '' && d.session !== st.liveId : st.view !== d.session) return
+      if (st.paused) {
+        setMissed((m) => m + d.items.length)
+        return
+      }
+      pendingRef.current.push(...d.items)
+      if (!rafRef.current) rafRef.current = requestAnimationFrame(flush)
+    })
+    es.addEventListener('session', (e) => {
+      const d = JSON.parse((e as MessageEvent).data)
+      setLiveId(d.live)
+      refreshSessions()
+      if (stateRef.current.view === LIVE) {
+        selectOnly(null)
+        setReloadKey((k) => k + 1)
+      }
+    })
+    es.addEventListener('modules', () => setModulesVersion((v) => v + 1))
+    es.addEventListener('scope', (e) => scopeChanged(JSON.parse((e as MessageEvent).data)))
+    es.addEventListener('intercept', (e) => setIcpt(JSON.parse((e as MessageEvent).data)))
+    return () => {
+      es.close()
+      clearTimeout(probe)
+      if (rafRef.current) cancelAnimationFrame(rafRef.current)
+    }
+  }, [flush, refreshSessions, scopeChanged, selectOnly])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !panel && !noteEdit) selectOnly(null)
+      const typing = document.activeElement?.matches('input, textarea, select, [contenteditable="true"]')
+      if (e.key === '/' && !typing) {
+        e.preventDefault()
+        document.getElementById('filter-q')?.focus()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [panel, noteEdit, selectOnly])
+
+  const selectSession = (id: string) => {
+    selectOnly(null)
+    setPaused(false)
+    setAutoScroll(id === LIVE)
+    setView(id)
+  }
+
+  const togglePause = () => {
+    if (paused) {
+      setPaused(false)
+      setReloadKey((k) => k + 1)
+    } else setPaused(true)
+  }
+
+  const newCapture = async () => {
+    try {
+      await api.rotate()
+      refreshSessions()
+    } catch (e) {
+      setError(String((e as Error).message))
+    }
+  }
+
+  const importHAR = async (file: File) => {
+    try {
+      const res = await api.importHAR(file)
+      refreshSessions()
+      selectSession(res.session)
+    } catch (e) {
+      setError(String((e as Error).message))
+    }
+  }
+
+  const deleteSession = async () => {
+    if (view === LIVE || view === liveId) return
+    if (!confirm(`Delete capture file ${view}? This cannot be undone.`)) return
+    try {
+      await api.deleteSession(view)
+      selectSession(LIVE)
+      refreshSessions()
+    } catch (e) {
+      setError(String((e as Error).message))
+    }
+  }
+
+  const startDrag = (e: React.MouseEvent) => {
+    e.preventDefault()
+    const main = mainRef.current
+    if (!main) return
+    const rect = main.getBoundingClientRect()
+    const onMove = (ev: MouseEvent) => {
+      const f = Math.min(0.85, Math.max(0.15, (ev.clientX - rect.left) / rect.width))
+      setSplit(f)
+    }
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      setSplit((f) => {
+        try {
+          localStorage.setItem('ps.split', String(f))
+        } catch {
+          /* ignore */
+        }
+        return f
+      })
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
+
+  const isLive = view === LIVE || view === liveId
+  const sessionLabel = useMemo(() => {
+    const others = sessions.filter((s) => s.id !== liveId)
+    return others
+  }, [sessions, liveId])
+  const activeFilters = Object.entries(filter).filter(([k, v]) => k !== 'body' && v).length
+
+  return (
+    <div className="app" inert={serverDown}>
+      <header className="toolbar">
+        <div className="brand">
+          <img src="/favicon.svg" alt="" width={20} height={20} />
+          <span>ProxyScope</span>
+        </div>
+        <div className="seg mode-switch" role="tablist" aria-label="View">
+          <button role="tab" aria-selected={mode === 'traffic'} className={mode === 'traffic' ? 'on' : ''} onClick={() => setMode('traffic')}>
+            Traffic
+          </button>
+          <button
+            role="tab"
+            aria-selected={mode === 'intercept'}
+            className={`${mode === 'intercept' ? 'on' : ''}${icpt?.settings.enabled ? ' icpt-live' : ''}`}
+            onClick={() => setMode('intercept')}
+            title={icpt?.settings.enabled ? `Interception is ON (${icpt.items.length} held)` : 'Interception is off'}
+          >
+            Intercept
+            {!!icpt?.items.length && <span className="badge">{icpt.items.length}</span>}
+          </button>
+          <button role="tab" aria-selected={mode === 'repeater'} className={mode === 'repeater' ? 'on' : ''} onClick={() => setMode('repeater')}>
+            Repeat
+          </button>
+          <button role="tab" aria-selected={mode === 'analytics'} className={mode === 'analytics' ? 'on' : ''} onClick={() => setMode('analytics')}>
+            Analytics
+          </button>
+          <button role="tab" aria-selected={mode === 'security'} className={mode === 'security' ? 'on' : ''} onClick={() => setMode('security')}>
+            Security
+          </button>
+          <button role="tab" aria-selected={mode === 'decoder'} className={mode === 'decoder' ? 'on' : ''} onClick={() => setMode('decoder')}>
+            Decode
+          </button>
+        </div>
+        {(mode === 'traffic' || mode === 'analytics' || mode === 'security') && (
+        <>
+        <select
+          className="session-select"
+          value={view === liveId ? LIVE : view}
+          onChange={(e) => selectSession(e.target.value)}
+          onFocus={refreshSessions}
+          aria-label="Capture session"
+        >
+          <option value={LIVE}>● Live capture {liveId ? `(${liveId})` : ''}</option>
+          {sessionLabel.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.id} · {formatBytes(s.size)}
+            </option>
+          ))}
+        </select>
+        {mode === 'security' ? null : isLive ? (
+          <>
+            <button className={`btn${paused ? ' warn' : ''}`} onClick={togglePause} title="Pause live updates">
+              {paused ? `▶ Resume${missed ? ` (${missed} new)` : ''}` : '❚❚ Pause'}
+            </button>
+            <label
+              className="check"
+              title={sort ? 'Auto-scroll is off while the list is sorted by a column' : 'Keep the newest exchange in view'}
+            >
+              <input
+                type="checkbox"
+                checked={autoScroll && !sort}
+                disabled={!!sort}
+                onChange={(e) => setAutoScroll(e.target.checked)}
+              />
+              Auto-scroll
+            </label>
+            <button className="btn" onClick={newCapture} title="Close the current capture file and start a new one">
+              New capture
+            </button>
+          </>
+        ) : (
+          <button className="btn danger" onClick={deleteSession}>Delete file</button>
+        )}
+        </>
+        )}
+        <span className="spacer" />
+        {mode === 'traffic' && (
+        <>
+        <button className="btn" onClick={() => fileInput.current?.click()}>Import HAR</button>
+        <input
+          ref={fileInput}
+          type="file"
+          accept=".har,application/json"
+          hidden
+          onChange={(e) => {
+            const f = e.target.files?.[0]
+            if (f) importHAR(f)
+            e.target.value = ''
+          }}
+        />
+        <a className="btn" href={api.harURL(view, debFilter)} download>Export HAR</a>
+        </>
+        )}
+        <button
+          className={`btn${scopeActive(scope) ? ' active-scope' : ''}`}
+          onClick={() => setPanel('scope')}
+          title="Choose which URLs are recorded"
+        >
+          Scope{scope && scopeActive(scope) ? ` (${scope.include.length + scope.exclude.length})` : ''}
+        </button>
+        <button className="btn" onClick={() => openCaptureRules()} title="Choose MIME types that are not captured">
+          Capture rules
+        </button>
+        <button className="btn" onClick={() => setPanel('modules')}>Modules</button>
+        <button className="btn primary" onClick={() => setPanel('setup')}>Setup</button>
+      </header>
+
+      {mode === 'traffic' && (
+      <div className="filterbar">
+        <span className="filter-q-wrap">
+          <input
+            id="filter-q"
+            className="filter-q"
+            placeholder={filter.regex ? 'Regex on URL or tag, e.g. /users/\\d+  ( / )' : 'Filter by URL or tag  ( / )'}
+            value={filter.q}
+            onChange={(e) => setFilter({ ...filter, q: e.target.value })}
+            aria-invalid={badRegex}
+            title={badRegex ? 'Not a valid regular expression' : undefined}
+            aria-busy={searching}
+          />
+          {searching && <span className="spinner" aria-hidden="true" />}
+        </span>
+        <button
+          className={`btn small regex-toggle${filter.regex ? ' on' : ''}`}
+          aria-pressed={filter.regex}
+          onClick={() => setFilter({ ...filter, regex: !filter.regex })}
+          title="Use a regular expression (case-insensitive, RE2 syntax: no lookarounds or backreferences)"
+        >
+          .*
+        </button>
+        <label className="check" title="Also search headers and decoded bodies (server-side)">
+          <input type="checkbox" checked={filter.body} onChange={(e) => setFilter({ ...filter, body: e.target.checked })} />
+          Search bodies
+        </label>
+        <label
+          className="check"
+          title={
+            scopeActive(scope)
+              ? 'Show only exchanges that match the current scope (useful for saved and imported captures)'
+              : 'Define a scope first'
+          }
+        >
+          <input
+            type="checkbox"
+            checked={filter.scope && scopeActive(scope)}
+            disabled={!scopeActive(scope)}
+            onChange={(e) => setFilter({ ...filter, scope: e.target.checked })}
+          />
+          In scope only
+        </label>
+        <input
+          className="filter-host"
+          placeholder="Host"
+          value={filter.host}
+          onChange={(e) => setFilter({ ...filter, host: e.target.value })}
+        />
+        <select value={filter.method} onChange={(e) => setFilter({ ...filter, method: e.target.value })} aria-label="Method">
+          <option value="">Any method</option>
+          {['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'CONNECT'].map((m) => (
+            <option key={m}>{m}</option>
+          ))}
+        </select>
+        <select value={filter.status} onChange={(e) => setFilter({ ...filter, status: e.target.value })} aria-label="Status">
+          <option value="">Any status</option>
+          <option value="2xx">2xx</option>
+          <option value="3xx">3xx</option>
+          <option value="4xx">4xx</option>
+          <option value="5xx">5xx</option>
+          <option value="error">Errors</option>
+        </select>
+        <select value={filter.type} onChange={(e) => setFilter({ ...filter, type: e.target.value })} aria-label="Type">
+          <option value="">Any type</option>
+          <option value="json">JSON</option>
+          <option value="html">HTML</option>
+          <option value="javascript">JavaScript</option>
+          <option value="css">CSS</option>
+          <option value="image">Images</option>
+          <option value="xml">XML</option>
+          <option value="websocket">WebSocket</option>
+          <option value="tunnel">Tunnels</option>
+        </select>
+        <HighlightFilter value={filter.highlight} onChange={(highlight) => setFilter({ ...filter, highlight })} />
+        {activeFilters > 0 && (
+          <button className="btn small" onClick={() => setFilter(emptyFilter)}>Clear filters</button>
+        )}
+        <span className="spacer" />
+        {selectedIds.size > 1 && (
+          <span className="muted small" title="Ctrl/Cmd+click or Shift+click to change the selection. Keys 1–6 highlight, 0 clears.">
+            {selectedIds.size.toLocaleString()} selected
+          </span>
+        )}
+        <span className="muted small" role="status">{searching ? (filter.q ? 'Searching…' : 'Loading…') : `${items.length.toLocaleString()} shown`}</span>
+      </div>
+      )}
+
+      {shownError && (
+        <div className="notice err banner">
+          {shownError}
+          <button className="btn small" onClick={() => setError('')}>Dismiss</button>
+        </div>
+      )}
+
+      {mode === 'repeater' ? (
+        <Suspense fallback={<div className="main muted pad">Loading repeater…</div>}>
+          <RepeaterView onOpenExchange={openExchange} />
+        </Suspense>
+      ) : mode === 'analytics' ? (
+        <Suspense fallback={<div className="main muted pad">Loading…</div>}>
+          <AnalyticsView
+            key={view}
+            session={view}
+            filter={debFilter}
+            onShow={(patch) => {
+              setFilter((f) => ({ ...f, ...patch }))
+              setMode('traffic')
+            }}
+            onClearFilter={() => setFilter(emptyFilter)}
+          />
+        </Suspense>
+      ) : mode === 'security' ? (
+        <Suspense fallback={<div className="main muted pad">Loading…</div>}>
+          <SecurityView
+            key={view}
+            session={view}
+            onOpenExchange={(id) => {
+              setMode('traffic')
+              selectOnly(id)
+            }}
+          />
+        </Suspense>
+      ) : mode === 'decoder' ? (
+        <Suspense fallback={<div className="main muted pad">Loading…</div>}>
+          <DecoderView seed={decoderSeed} />
+        </Suspense>
+      ) : mode === 'intercept' ? (
+        <Suspense fallback={<div className="main muted pad">Loading…</div>}>
+          <InterceptView state={icpt} scope={scope} onError={setError} />
+        </Suspense>
+      ) : (
+      <main className="main" ref={mainRef}>
+        <div className={`pane-list${searching ? ' searching' : ''}`} aria-busy={searching} style={{ width: selected !== null ? `${split * 100}%` : '100%' }}>
+          <ExchangeList
+            items={sorted}
+            selectedId={selected}
+            selectedIds={selectedIds}
+            onSelect={onRowSelect}
+            onSelectAll={selectAll}
+            onHighlightKey={onHighlightKey}
+            autoScroll={isLive && autoScroll && !paused && !sort}
+            onUserScrollUp={() => setAutoScroll(false)}
+            sort={sort}
+            onSort={onSort}
+            onRowContextMenu={openRowMenu}
+          />
+        </div>
+        {selected !== null && (
+          <>
+            <div className="divider" onMouseDown={startDrag} role="separator" aria-orientation="vertical" />
+            <div className="pane-detail">
+              <DetailPane
+                session={view}
+                id={selected}
+                framesVersion={framesVersion}
+                onClose={() => selectOnly(null)}
+                onIgnoreMime={openCaptureRules}
+                onScopeMenu={openScopeMenu}
+                onRepeat={openRepeat}
+                search={searchHL}
+              />
+            </div>
+          </>
+        )}
+      </main>
+      )}
+
+      <footer className="statusbar">
+        <span className={`dot ${connected ? 'ok' : 'bad'}`} />
+        <span>{connected ? 'Connected' : 'Disconnected'}</span>
+        <span>Proxy {status?.proxy ?? '…'}</span>
+        <span>TLS interception {status?.mitm ? 'on' : 'off'}</span>
+        {stats.liveCount !== undefined && <span>Live: {stats.liveCount.toLocaleString()} exchanges · {formatBytes(stats.liveSize ?? 0)}</span>}
+        {stats.recorder && stats.recorder.dropped > 0 && (
+          <span className="warn-text">{stats.recorder.dropped.toLocaleString()} dropped</span>
+        )}
+        {!!stats.ignored && (
+          <button className="link-btn" onClick={() => openCaptureRules()} title="Exchanges not tracked because of capture rules">
+            {stats.ignored.toLocaleString()} ignored by capture rules
+          </button>
+        )}
+        {icpt?.settings.enabled && (
+          <button className="link-btn icpt-status" onClick={() => setMode('intercept')} title="Open the Intercept view">
+            ● Intercept ON{icpt.items.length ? ` · ${icpt.items.length} held` : ''}
+          </button>
+        )}
+        {!!stats.outOfScope && (
+          <button
+            className="link-btn"
+            onClick={() => setPanel('scope')}
+            title="Requests and connections not recorded because they are out of scope"
+          >
+            {stats.outOfScope.toLocaleString()} out of scope
+          </button>
+        )}
+        <span className="spacer" />
+        <span className="muted">v{status?.version}</span>
+      </footer>
+
+      {panel === 'scope' && <ScopePanel onClose={() => setPanel('')} onSaved={scopeChanged} />}
+      {menu && <ContextMenu x={menu.x} y={menu.y} items={menuItems} onClose={() => setMenu(null)} />}
+      {noteEdit && (
+        <NoteDialog
+          count={noteEdit.ids.length}
+          initial={noteEdit.initial}
+          onClose={() => setNoteEdit(null)}
+          onSave={(note) => {
+            setNoteEdit(null)
+            applyMark(noteEdit.ids, { note })
+          }}
+        />
+      )}
+      {serverDown && <ServerDownDialog />}
+      {toast && (
+        <div className="toast" role="status">
+          <span>{toast.message}</span>
+          {toast.undo && (
+            <button className="btn small" onClick={() => undoScope(toast.undo!)}>
+              Undo
+            </button>
+          )}
+          <button className="btn icon" aria-label="Dismiss" onClick={() => setToast(null)}>
+            ✕
+          </button>
+        </div>
+      )}
+      <SelectionDecoder
+        onOpenDecoder={(input, steps) => {
+          setDecoderSeed({ input, steps, n: Date.now() })
+          setMode('decoder')
+        }}
+      />
+      {panel === 'capture' && <CaptureRulesPanel onClose={() => setPanel('')} seed={ignoreSeed} />}
+      {panel === 'modules' && <ModulesPanel onClose={() => setPanel('')} version={modulesVersion} />}
+      {panel === 'setup' && <SetupPanel onClose={() => setPanel('')} status={status} />}
+    </div>
+  )
+}
