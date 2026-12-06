@@ -30,7 +30,6 @@ and nothing is sent to the server.
 
 ![Decode data](./imgs/decode.png)
 
-
 ## Highlight Items
 
 Mark exchanges with one of six colours and an optional note, from the row context menu
@@ -39,7 +38,6 @@ chip. You can filter by highlight, and free-text search also matches notes. Mark
 saved in a sidecar file next to the capture, so the capture itself stays append-only.
 
 ![Highlight items](./imgs/highlights.png)
-
 
 ## Intercept
 
@@ -51,7 +49,6 @@ Captures record what was actually sent, tagged `intercepted`, `intercept:edited`
 
 ![Intercept](./imgs/intercept.png)
 
-
 ## Repeat Raw Request
 
 Resend a captured request byte-for-byte to a separate target, with optional
@@ -62,7 +59,6 @@ shown too.
 
 ![Repeat raw](./imgs/repeat-raw.png)
 
-
 ## Scripted Repeat Behaviour
 
 Turn a request into a JavaScript script that runs in a sandboxed Web Worker. You can run
@@ -72,3 +68,15 @@ no-code rules (status, header, body, regex, size, time). They can be exported as
 and opened in Traffic.
 
 ![Script repeat](./imgs/repeat-script.png)
+
+## Analytics
+
+A report built from the capture: counts of exchanges, hosts, GET and body parameters and
+response data. It also shows a searchable site tree, the MIME types and every parameter
+with its values. **Technologies** passively fingerprints servers, frameworks, libraries and
+identity providers from headers, cookies, tokens and bodies, masking any secrets in the
+evidence. Click a domain, path, parameter or value to drill down. Breadcrumbs take you back,
+and **Show in Traffic** opens the current view as a filtered list. The report respects the
+Traffic filters, and **Items to scan** sets how many bodies are read for the slower cards.
+
+![Analytics](./imgs/analytics.png)
