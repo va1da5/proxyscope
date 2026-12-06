@@ -62,6 +62,7 @@ export default function RepeaterView({ onOpenExchange }: Props) {
 
 // ---------------------------------------------------------------- saved scripts
 
+
 function SavedScriptsMenu() {
   const [open, setOpen] = useState(false)
   const [list, setList] = useState<{ name: string; modified: number }[] | null>(null)
@@ -173,6 +174,20 @@ function TabView({ tab, onOpenExchange }: { tab: Tab; onOpenExchange: (id: numbe
       flash(`Save failed: ${(e as Error).message}`)
     }
   }
+
+  // Ctrl/Cmd+S: save, or open the save dialog for a never-saved script.
+  // Re-subscribes every render so `save` sees the current tab; cheap.
+  useEffect(() => {
+    if (saveDialog) return
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        save(false)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
 
   const doToScript = () => {
     setConfirmConvert(null)
@@ -326,6 +341,9 @@ function TabView({ tab, onOpenExchange }: { tab: Tab; onOpenExchange: (id: numbe
         </button>
         <button className="btn" onClick={() => save(true)}>
           Save as…
+        </button>
+        <button className="btn" onClick={() => repeaterStore.duplicate(tab.id)} title="Open a copy of this tab to experiment on; the original stays as it is">
+          Duplicate
         </button>
       </div>
 

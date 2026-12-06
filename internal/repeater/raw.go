@@ -118,8 +118,9 @@ func normalizeHead(in []byte) []byte {
 
 // fixContentLength sets Content-Length to the body length, editing only that
 // header line (other bytes, including line endings, are preserved). A header
-// is added when a body is present and neither Content-Length nor
-// Transfer-Encoding is set.
+// is added when neither Content-Length nor Transfer-Encoding is set and there
+// is a body or the method expects one (POST/PUT/PATCH get "0", as net/http
+// sends; servers answer 411 Length Required otherwise).
 func fixContentLength(in []byte) []byte {
 	head, sep, body := splitHead(in)
 	if sep == "" {
@@ -149,7 +150,11 @@ func fixContentLength(in []byte) []byte {
 	for _, l := range lines {
 		buf.Write(l)
 	}
-	if !found && !te && len(body) > 0 {
+	method := ""
+	if f := bytes.Fields(lines[0]); len(f) > 0 {
+		method = strings.ToUpper(string(f[0]))
+	}
+	if !found && !te && (len(body) > 0 || method == "POST" || method == "PUT" || method == "PATCH") {
 		buf.Write(eol)
 		buf.WriteString("Content-Length: " + strconv.Itoa(len(body)))
 	}

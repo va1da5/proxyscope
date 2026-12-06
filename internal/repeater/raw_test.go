@@ -30,6 +30,9 @@ func TestPrepareRaw(t *testing.T) {
 		{"cl add", "POST / HTTP/1.1\nHost: a\n\nabcd", true, true, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nabcd"},
 		{"cl with te untouched", "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", false, true, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"},
 		{"no body no cl", "GET / HTTP/1.1\r\nHost: a\r\n\r\n", true, true, "GET / HTTP/1.1\r\nHost: a\r\n\r\n"},
+		{"empty post gets cl 0", "POST / HTTP/1.1\r\nHost: a\r\n\r\n", false, true, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"},
+		{"empty post existing cl kept at 0", "POST / HTTP/1.1\nContent-Length: 5\n\n", false, true, "POST / HTTP/1.1\nContent-Length: 0\n\n"},
+		{"empty delete no cl", "DELETE / HTTP/1.1\r\nHost: a\r\n\r\n", false, true, "DELETE / HTTP/1.1\r\nHost: a\r\n\r\n"},
 		{"malformed left alone", "GARBAGE", false, true, "GARBAGE"},
 	}
 	for _, c := range cases {

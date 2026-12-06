@@ -14,6 +14,41 @@ function indent(s: string, n: number): string {
     .join('\n')
 }
 
+/** Object-literal lines for decoded params; a repeated key becomes an array (send() expands arrays). */
+function paramLines(entries: [string, string][], pad: string): string[] {
+  const grouped = new Map<string, string[]>()
+  for (const [k, v] of entries) grouped.set(k, [...(grouped.get(k) ?? []), v])
+  return [...grouped].map(([k, vs]) => `${pad}${key(k)}: ${JSON.stringify(vs.length === 1 ? vs[0] : vs)},`)
+}
+
+/**
+ * True when URLSearchParams decodes and re-encodes without losing bytes. Invalid
+ * UTF-8 (%FF, %C0%AE) or a stray "%zz" would come back changed, so such input stays raw.
+ */
+function decodesCleanly(encoded: string): boolean {
+  try {
+    decodeURIComponent(encoded.replace(/\+/g, ' '))
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Splits the query string off a URL into decoded params; null when there is none, the URL does not parse, or decoding would lose bytes. */
+function splitQuery(raw: string): { url: string; search: string; entries: [string, string][]; exact: boolean } | null {
+  let u: URL
+  try {
+    u = new URL(raw)
+  } catch {
+    return null
+  }
+  const search = u.search
+  if (!search || search === '?' || !decodesCleanly(search.slice(1))) return null
+  const params = new URLSearchParams(search)
+  u.search = ''
+  return { url: u.toString(), search, entries: [...params.entries()], exact: '?' + params.toString() === search }
+}
+
 // Headers that are derived from the URL/body or are connection-specific.
 const SKIP = new Set(['content-length', 'connection', 'proxy-connection', 'keep-alive', 'transfer-encoding', 'te', 'upgrade'])
 
@@ -39,7 +74,14 @@ export function scriptFromDetail(d: Detail): string {
 
   const lines: string[] = []
   lines.push(`  method: ${JSON.stringify(req.method)},`)
-  lines.push(`  url: ${JSON.stringify(req.url)},`)
+  const q = splitQuery(req.url)
+  if (q) {
+    lines.push(`  url: ${JSON.stringify(q.url)},`)
+    if (!q.exact) lines.push(`  // query is re-encoded when sent; original: ${JSON.stringify(q.search)}`)
+    lines.push('  query: {', ...paramLines(q.entries, '    '), '  },')
+  } else {
+    lines.push(`  url: ${JSON.stringify(req.url)},`)
+  }
   if (headers.length) {
     lines.push('  headers: {')
     for (const [k, v] of headers) lines.push(`    ${key(k)}: ${JSON.stringify(v)},`)
@@ -67,17 +109,10 @@ export function scriptFromDetail(d: Detail): string {
         /* fall through to raw text */
       }
     }
-    if (!done && ct.includes('application/x-www-form-urlencoded')) {
-      const params = new URLSearchParams(text)
-      const entries = [...params.entries()]
-      const unique = new Set(entries.map(([k]) => k)).size === entries.length
-      if (unique) {
-        lines.push('  form: {')
-        for (const [k, v] of entries) lines.push(`    ${key(k)}: ${JSON.stringify(v)},`)
-        lines.push('  },')
-        bodyKey = 'form'
-        done = true
-      }
+    if (!done && ct.includes('application/x-www-form-urlencoded') && decodesCleanly(text)) {
+      lines.push('  form: {', ...paramLines([...new URLSearchParams(text).entries()], '    '), '  },')
+      bodyKey = 'form'
+      done = true
     }
     if (!done) {
       lines.push(`  body: ${JSON.stringify(text)},`)
@@ -94,7 +129,9 @@ export function scriptFromDetail(d: Detail): string {
         ? `    // form: { ...request.form, username: item },`
         : bodyKey === 'body'
           ? `    // body: request.body.replace('PLACEHOLDER', item),`
-          : `    // query: { id: item },  // merged into the URL's query string`
+          : q
+            ? `    // query: { ...request.query, id: item },`
+            : `    // query: { id: item },  // merged into the URL's query string`
 
   const started = new Date(d.startedAt).toLocaleString(undefined, { hour12: false })
   return `// Repeat of #${d.id} (${req.method} ${req.url})

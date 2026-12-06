@@ -158,7 +158,7 @@ interface Props {
   language?: 'javascript' | 'http'
 }
 
-const darkQuery = '(prefers-color-scheme: dark)'
+const isDark = () => document.documentElement.dataset.theme === 'dark'
 
 export default function Editor({ value, onChange, onRun, language = 'javascript' }: Props) {
   const host = useRef<HTMLDivElement>(null)
@@ -170,7 +170,6 @@ export default function Editor({ value, onChange, onRun, language = 'javascript'
 
   useEffect(() => {
     const theme = new Compartment()
-    const mq = window.matchMedia(darkQuery)
     const v = new EditorView({
       parent: host.current!,
       state: EditorState.create({
@@ -192,7 +191,7 @@ export default function Editor({ value, onChange, onRun, language = 'javascript'
             ]),
           ),
           baseTheme,
-          theme.of(mq.matches ? oneDark : lightTheme),
+          theme.of(isDark() ? oneDark : lightTheme),
           EditorView.updateListener.of((u) => {
             if (u.docChanged) cb.current.onChange(u.state.doc.toString())
           }),
@@ -208,10 +207,11 @@ export default function Editor({ value, onChange, onRun, language = 'javascript'
         v.focus()
       },
     })
-    const onScheme = () => v.dispatch({ effects: theme.reconfigure(mq.matches ? oneDark : lightTheme) })
-    mq.addEventListener('change', onScheme)
+    // Follows the app theme (src/theme.ts), which also tracks the system setting.
+    const themeWatch = new MutationObserver(() => v.dispatch({ effects: theme.reconfigure(isDark() ? oneDark : lightTheme) }))
+    themeWatch.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
     return () => {
-      mq.removeEventListener('change', onScheme)
+      themeWatch.disconnect()
       v.destroy()
       view.current = null
     }

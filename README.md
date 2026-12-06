@@ -72,6 +72,7 @@ machines.
   pause/resume/stop. Results show pass/fail for `expect()` assertions and for no-code
   assertion rules (header/body contains, regex, size, status, time), and can be exported
   as CSV/JSON. Scripts can be saved to `data/scripts`. See [Repeater scripts](#repeater-scripts)
+
 - Scope limits recording to the URLs you care about. Include prefixes define the scope
   (an empty list means everything) and exclude prefixes carve parts out, e.g. include
   `https://api.example.com/v1` and `*.example.org`, exclude `api.example.com/v1/health`.
@@ -102,15 +103,15 @@ machines.
   - A09 logging: log content served to clients
   - A10 SSRF: URL parameters, internal or cloud-metadata targets, leaked instance credentials
   - A06 vulnerable components: see below Server software, frameworks and JavaScript libraries
-  whose versions show in the traffic (headers, page markers, script names and banners) are
-  checked against public vulnerability data: retire.js and NVD for known CVEs, CISA KEV
-  (known-exploited CVEs become critical) and endoflife.date for unsupported releases. That
-  data is downloaded when a scan needs it and cached in `data/vulndb` for 24 hours.
-  Findings are grouped (one issue per host or endpoint), each has a severity, CWE, OWASP category and fix, and they're saved next to the capture
-  (`<capture>.pxc.findings.json`) so reopening it needs no rescan. Scans can be paused, resumed and
-  continued as a live capture grows. The **Workers** setting on the Passive scan card (`workers` in
-  settings, `-workers` on the command line) scans several responses at once; it defaults to 1 to go
-  easy on laptops. See [Security scanning in CI](#security-scanning-in-ci)
+    whose versions show in the traffic (headers, page markers, script names and banners) are
+    checked against public vulnerability data: retire.js and NVD for known CVEs, CISA KEV
+    (known-exploited CVEs become critical) and endoflife.date for unsupported releases. That
+    data is downloaded when a scan needs it and cached in `data/vulndb` for 24 hours.
+    Findings are grouped (one issue per host or endpoint), each has a severity, CWE, OWASP category and fix, and they're saved next to the capture
+    (`<capture>.pxc.findings.json`) so reopening it needs no rescan. Scans can be paused, resumed and
+    continued as a live capture grows. The **Workers** setting on the Passive scan card (`workers` in
+    settings, `-workers` on the command line) scans several responses at once; it defaults to 1 to go
+    easy on laptops. See [Security scanning in CI](#security-scanning-in-ci)
 
 ### Active scanning
 
@@ -174,7 +175,13 @@ scan** (which asks for confirmation and lists the targets) or pass `-active` to
       "rateLimit": 10,
       "profiles": { "bob": { "Cookie": "session=…" } },
       "schemas": ["./api/openapi.json", "https://staging.example.com/graphql"],
-      "discovery": { "depth": 3, "maxRequests": 2000, "concurrency": 4, "delayMs": 0, "wordlist": "./security/paths.txt" }
+      "discovery": {
+        "depth": 3,
+        "maxRequests": 2000,
+        "concurrency": 4,
+        "delayMs": 0,
+        "wordlist": "./security/paths.txt"
+      }
     }
   }
 }
@@ -224,28 +231,35 @@ in a sandboxed Web Worker. Requests go through `send()`, which ProxyScope perfor
 any header can be set and CORS doesn't apply.
 
 ```js
-async function setup(ctx) {               // optional, runs once; result is ctx.state
-  const login = await send({ method: 'POST', url: 'https://api.example.com/login', json: { user: 'u', password: 'p' } })
-  return { token: login.json().token }
+async function setup(ctx) {
+  // optional, runs once; result is ctx.state
+  const login = await send({
+    method: "POST",
+    url: "https://api.example.com/login",
+    json: { user: "u", password: "p" },
+  });
+  return { token: login.json().token };
 }
 
-async function run(item, ctx) {           // item: the current JSON element / CSV row / wordlist line
+async function run(item, ctx) {
+  // item: the current JSON element / CSV row / wordlist line
   const res = await send({
-    method: 'GET',
-    url: 'https://api.example.com/users',
-    query: { id: item.id },               // merged into the URL
+    method: "GET",
+    url: "https://api.example.com/users",
+    query: { id: item.id }, // merged into the URL
     headers: { authorization: `Bearer ${ctx.state.token}` },
-  })
-  expect(res).toHaveStatus(200)
-  expect(res).toContain(item.name)        // body contains
-  expect(res.body).toMatch(/"id":\s*\d+/)  // regex
-  expect(res).toHaveHeader('content-type', /json/)
-  expect(res.size).toBeLessThan(10_000)
-  return res
+  });
+  expect(res).toHaveStatus(200);
+  expect(res).toContain(item.name); // body contains
+  expect(res.body).toMatch(/"id":\s*\d+/); // regex
+  expect(res).toHaveHeader("content-type", /json/);
+  expect(res.size).toBeLessThan(10_000);
+  return res;
 }
 
-function* data() {                        // optional data source ("Script data()")
-  for (const id of range(1, 100)) yield { id, name: randomString(6) }
+function* data() {
+  // optional data source ("Script data()")
+  for (const id of range(1, 100)) yield { id, name: randomString(6) };
 }
 ```
 
@@ -300,23 +314,23 @@ exchange. See `modules/examples/` for complete modules.
 
 ## Flags
 
-| Flag | Default | |
-|---|---|---|
-| `-listen` | `:8080` | proxy address |
-| `-ui` | `127.0.0.1:8081` | UI/API address (no auth — keep it on localhost) |
-| `-data` | `./data` | captures, CA, modules, compilation cache |
-| `-modules` | `<data>/modules` | module directory |
-| `-max-body` | `10MiB` | per-body capture cap |
-| `-mitm` | `true` | TLS interception |
-| `-mitm-allow` / `-mitm-deny` | | comma-separated host globs, e.g. `*.example.com` |
-| `-upstream-insecure` | `false` | skip upstream certificate verification |
-| `-module-timeout` | `100ms` | per-hook deadline |
-| `-ws-strip-extensions` | `true` | disable WebSocket compression so frames are readable |
-| `-queue` | `4096` | recorder queue size (captures are dropped, never delayed, when full) |
-| `-scope-include` | | comma-separated URL prefixes to record, e.g. `https://api.example.com/v1,*.example.org` |
-| `-scope-exclude` | | comma-separated URL prefixes never to record |
-| `-ignore-mime` | | comma-separated MIME patterns not to capture, e.g. `image/*,font/*` |
-| `-ignore-mode` | `metadata` | `metadata` (track without body) or `drop` (don't track) |
+| Flag                         | Default          |                                                                                         |
+| ---------------------------- | ---------------- | --------------------------------------------------------------------------------------- |
+| `-listen`                    | `:8080`          | proxy address                                                                           |
+| `-ui`                        | `127.0.0.1:8081` | UI/API address (no auth — keep it on localhost)                                         |
+| `-data`                      | `./data`         | captures, CA, modules, compilation cache                                                |
+| `-modules`                   | `<data>/modules` | module directory                                                                        |
+| `-max-body`                  | `10MiB`          | per-body capture cap                                                                    |
+| `-mitm`                      | `true`           | TLS interception                                                                        |
+| `-mitm-allow` / `-mitm-deny` |                  | comma-separated host globs, e.g. `*.example.com`                                        |
+| `-upstream-insecure`         | `false`          | skip upstream certificate verification                                                  |
+| `-module-timeout`            | `100ms`          | per-hook deadline                                                                       |
+| `-ws-strip-extensions`       | `true`           | disable WebSocket compression so frames are readable                                    |
+| `-queue`                     | `4096`           | recorder queue size (captures are dropped, never delayed, when full)                    |
+| `-scope-include`             |                  | comma-separated URL prefixes to record, e.g. `https://api.example.com/v1,*.example.org` |
+| `-scope-exclude`             |                  | comma-separated URL prefixes never to record                                            |
+| `-ignore-mime`               |                  | comma-separated MIME patterns not to capture, e.g. `image/*,font/*`                     |
+| `-ignore-mode`               | `metadata`       | `metadata` (track without body) or `drop` (don't track)                                 |
 
 The `-scope-*` and `-ignore-*` flags override the settings saved in `data/settings.json`
 and are saved as the new settings. If they're not given, the saved settings are used.

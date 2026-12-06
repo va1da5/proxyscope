@@ -22,7 +22,17 @@ export interface SwatchRow {
   separatorBefore?: boolean
 }
 
-export type MenuEntry = MenuItem | SwatchRow
+/** A labelled segmented switch; stays open on pick so the change can be previewed. */
+export interface ChoiceRow {
+  type: 'choice'
+  label: string
+  value: string
+  options: { value: string; label: string; title?: string }[]
+  onPick: (value: string) => void
+  separatorBefore?: boolean
+}
+
+export type MenuEntry = MenuItem | SwatchRow | ChoiceRow
 
 interface Props {
   x: number
@@ -77,7 +87,28 @@ export function ContextMenu({ x, y, items, onClose }: Props) {
   return (
     <div ref={ref} className="ctx-menu" role="menu" style={pos} onKeyDown={onKeyDown}>
       {items.map((it, i) =>
-        'type' in it ? (
+        'type' in it && it.type === 'choice' ? (
+          <div key={i}>
+            {it.separatorBefore && <div className="ctx-sep" role="separator" />}
+            <div className="ctx-choice" role="group" aria-label={it.label}>
+              <span className="muted small">{it.label}</span>
+              <span className="seg">
+                {it.options.map((o) => (
+                  <button
+                    key={o.value}
+                    role="menuitemradio"
+                    aria-checked={it.value === o.value}
+                    className={it.value === o.value ? 'on' : ''}
+                    title={o.title}
+                    onClick={() => it.onPick(o.value)}
+                  >
+                    {o.label}
+                  </button>
+                ))}
+              </span>
+            </div>
+          </div>
+        ) : 'type' in it ? (
           <div key={i}>
             {it.separatorBefore && <div className="ctx-sep" role="separator" />}
             <div className="ctx-swatches">

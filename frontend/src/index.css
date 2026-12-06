@@ -35,39 +35,37 @@
   color-scheme: light;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) {
-    --bg: #15171c;
-    --bg-2: #1b1e24;
-    --bg-3: #252932;
-    --fg: #e4e7ec;
-    --fg-2: #98a0ae;
-    --border: #2d323c;
-    --accent: #4f8cff;
-    --sel: #23365c;
-    --hover: #1f232b;
-    --ok: #4ade80;
-    --redir: #a78bfa;
-    --client-err: #fbbf24;
-    --server-err: #f87171;
-    --code-bg: #1a1d23;
-    --j-key: #7aa7ff;
-    --j-str: #6ee7b7;
-    --j-num: #fcd34d;
-    --j-lit: #d8b4fe;
-    --warn-bg: #3a2e12;
-    --warn-fg: #f6d58e;
-    --err-bg: #3b1c1c;
-    --err-fg: #fca5a5;
-    --hl-red: #f87171;
-    --hl-orange: #fb923c;
-    --hl-yellow: #facc15;
-    --hl-green: #4ade80;
-    --hl-blue: #60a5fa;
-    --hl-purple: #c084fc;
-    --hl-tint: 16%;
-    color-scheme: dark;
-  }
+:root[data-theme='dark'] {
+  --bg: #15171c;
+  --bg-2: #1b1e24;
+  --bg-3: #252932;
+  --fg: #e4e7ec;
+  --fg-2: #98a0ae;
+  --border: #2d323c;
+  --accent: #4f8cff;
+  --sel: #23365c;
+  --hover: #1f232b;
+  --ok: #4ade80;
+  --redir: #a78bfa;
+  --client-err: #fbbf24;
+  --server-err: #f87171;
+  --code-bg: #1a1d23;
+  --j-key: #7aa7ff;
+  --j-str: #6ee7b7;
+  --j-num: #fcd34d;
+  --j-lit: #d8b4fe;
+  --warn-bg: #3a2e12;
+  --warn-fg: #f6d58e;
+  --err-bg: #3b1c1c;
+  --err-fg: #fca5a5;
+  --hl-red: #f87171;
+  --hl-orange: #fb923c;
+  --hl-yellow: #facc15;
+  --hl-green: #4ade80;
+  --hl-blue: #60a5fa;
+  --hl-purple: #c084fc;
+  --hl-tint: 16%;
+  color-scheme: dark;
 }
 
 * {
@@ -1179,6 +1177,41 @@ pre.code.wrap {
   color: var(--server-err);
 }
 
+.ctx-choice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 5px 10px;
+}
+
+/* Undo the menu's full-width button rule inside the segmented switch. */
+.ctx-menu .seg button {
+  display: inline-block;
+  width: auto;
+  border-radius: 0;
+  padding: 3px 10px;
+  font-size: 12px;
+  color: var(--fg-2);
+  background: var(--bg);
+  border-right: 1px solid var(--border);
+}
+
+.ctx-menu .seg button:last-child {
+  border-right: none;
+}
+
+.ctx-menu .seg button:hover,
+.ctx-menu .seg button:focus-visible {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.ctx-menu .seg button.on {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
 .ctx-sep {
   height: 1px;
   margin: 4px 0;
@@ -1302,7 +1335,8 @@ table.modules th {
   padding: 4px 8px 0;
   border-bottom: 1px solid var(--border);
   background: var(--bg-2);
-  overflow-x: auto;
+  flex-wrap: wrap;
+  row-gap: 4px;
   flex: none;
 }
 
@@ -1368,6 +1402,12 @@ table.modules th {
 
 .saved-row button[role='menuitem'] {
   flex: 1;
+  min-width: 0;
+}
+
+.saved-row button.icon {
+  flex: none;
+  width: auto;
 }
 
 .rep-body {
@@ -2908,11 +2948,9 @@ textarea.dec-text {
   --match-fg: #1d2026;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) {
-    --match-bg: #8a6d1a;
-    --match-fg: #fff7e0;
-  }
+:root[data-theme='dark'] {
+  --match-bg: #8a6d1a;
+  --match-fg: #fff7e0;
 }
 
 .regex-toggle {

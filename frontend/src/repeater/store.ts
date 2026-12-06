@@ -263,6 +263,18 @@ export const repeaterStore = {
     set({ tabs: [...state.tabs, tab], activeId: tab.id })
   },
 
+  /** Copy a tab's editable state into a new, unsaved tab right after it (results and history are not copied). */
+  duplicate(id: string) {
+    const idx = state.tabs.findIndex((t) => t.id === id)
+    const src = state.tabs[idx]
+    if (!src) return
+    // No savedName: Save on the copy must never overwrite the original's saved script.
+    const tab: Tab = { ...src, ...tabDefaults(), mode: src.mode, raw: src.raw, id: newId(), name: `${src.name} copy`, savedName: undefined, run: undefined }
+    const tabs = [...state.tabs]
+    tabs.splice(idx + 1, 0, tab)
+    set({ tabs, activeId: tab.id })
+  },
+
   close(id: string) {
     runs.get(id)?.stop()
     const idx = state.tabs.findIndex((t) => t.id === id)

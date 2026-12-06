@@ -26,8 +26,18 @@ import { SelectionDecoder } from './decoder/SelectionDecoder'
 import type { DecoderStep } from './decoder/SelectionDecoder'
 import { loadSort, nextSort, saveSort, sortItems } from './sort'
 import type { Sort, SortKey } from './sort'
+import { loadTheme, setTheme } from './theme'
+import type { Theme } from './theme'
 
 const LIVE = 'live'
+
+const MODES = ['traffic', 'intercept', 'repeater', 'analytics', 'security', 'decoder'] as const
+type Mode = (typeof MODES)[number]
+
+function loadMode(): Mode {
+  const h = location.hash.slice(1)
+  return (MODES as readonly string[]).includes(h) ? (h as Mode) : 'traffic'
+}
 
 function loadSplit(): number {
   try {
@@ -58,7 +68,9 @@ export default function App() {
     outOfScope?: number
   }>({})
   const [scope, setScope] = useState<Scope | null>(null)
-  const [mode, setMode] = useState<'traffic' | 'intercept' | 'repeater' | 'analytics' | 'security' | 'decoder'>('traffic')
+  const [mode, setMode] = useState<Mode>(loadMode)
+  // replaceState: switching views shouldn't fill the back-button history.
+  useEffect(() => history.replaceState(null, '', `#${mode}`), [mode])
   const [decoderSeed, setDecoderSeed] = useState<{ input: string; steps: DecoderStep[]; n: number }>()
   const [icpt, setIcpt] = useState<InterceptState | null>(null)
   const [menu, setMenu] = useState<{
@@ -68,6 +80,8 @@ export default function App() {
     /** Set for the traffic list's row menu: the entries highlight actions apply to. */
     marks?: { ids: number[]; current?: string; note: string }
   } | null>(null)
+  const [theme, setThemeState] = useState<Theme>(loadTheme)
+  const [toolMenu, setToolMenu] = useState<{ x: number; y: number; kind: 'capture' | 'settings'; anchor: HTMLElement } | null>(null)
   const [noteEdit, setNoteEdit] = useState<{ ids: number[]; initial: string } | null>(null)
   const [toast, setToast] = useState<{ message: string; undo?: Scope } | null>(null)
   const [liveId, setLiveId] = useState<string>('')
@@ -491,7 +505,7 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !panel && !noteEdit) selectOnly(null)
+      if (e.key === 'Escape' && !panel && !noteEdit && !menu && !toolMenu) selectOnly(null)
       const typing = document.activeElement?.matches('input, textarea, select, [contenteditable="true"]')
       if (e.key === '/' && !typing) {
         e.preventDefault()
@@ -500,7 +514,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [panel, noteEdit, selectOnly])
+  }, [panel, noteEdit, menu, toolMenu, selectOnly])
 
   const selectSession = (id: string) => {
     selectOnly(null)
@@ -524,6 +538,8 @@ export default function App() {
       setError(String((e as Error).message))
     }
   }
+
+  const pickHAR = useCallback(() => fileInput.current?.click(), [])
 
   const importHAR = async (file: File) => {
     try {
@@ -579,6 +595,71 @@ export default function App() {
   }, [sessions, liveId])
   const activeFilters = Object.entries(filter).filter(([k, v]) => k !== 'body' && v).length
 
+  const fileActions = mode === 'traffic' || mode === 'analytics'
+  const captureItems: MenuEntry[] = [
+    ...(!fileActions ? [] : [isLive
+      ? { label: 'New capture', onSelect: newCapture, title: 'Close the current capture file and start a new one' }
+      : { label: 'Delete file', onSelect: deleteSession, danger: true }]),
+    ...(mode === 'traffic'
+      ? [
+          { label: 'Import HAR…', onSelect: pickHAR, separatorBefore: true },
+          {
+            label: 'Export HAR',
+            title: 'Export the exchanges shown, with the current filters',
+            onSelect: () => {
+              const a = document.createElement('a')
+              a.href = api.harURL(view, debFilter)
+              a.download = ''
+              a.click()
+            },
+          },
+        ]
+      : []),
+    {
+      label: 'Capture rules…',
+      onSelect: () => openCaptureRules(),
+      title: 'Choose MIME types that are not captured',
+      separatorBefore: fileActions,
+    },
+  ]
+  const settingsItems: MenuEntry[] = [
+    {
+      label: `Scope${scope && scopeActive(scope) ? ` (${scope.include.length + scope.exclude.length} rules)` : ''}`,
+      onSelect: () => setPanel('scope'),
+      title: 'Choose which URLs are recorded',
+    },
+    { label: 'Modules', onSelect: () => setPanel('modules'), separatorBefore: true },
+    { label: 'Setup', onSelect: () => setPanel('setup') },
+    {
+      type: 'choice' as const,
+      label: 'Theme',
+      value: theme,
+      separatorBefore: true,
+      options: [
+        { value: 'system', label: '◐ Auto', title: 'Follow the system setting' },
+        { value: 'light', label: '☀ Light' },
+        { value: 'dark', label: '☾ Dark' },
+      ],
+      onPick: (v: string) => {
+        setTheme(v as Theme)
+        setThemeState(v as Theme)
+      },
+    },
+  ]
+  const toolMenuButton = (kind: 'capture' | 'settings') => ({
+    'aria-haspopup': 'menu' as const,
+    'aria-expanded': toolMenu?.kind === kind,
+    // Keeps the menu's outside-click handler from closing it, so the click below can toggle it.
+    onMouseDown: (e: React.MouseEvent) => {
+      if (toolMenu?.kind === kind) e.stopPropagation()
+    },
+    onClick: (e: React.MouseEvent<HTMLButtonElement>) => {
+      const anchor = e.currentTarget
+      const r = anchor.getBoundingClientRect()
+      setToolMenu((cur) => (cur?.kind === kind ? null : { x: r.left, y: r.bottom + 2, kind, anchor }))
+    },
+  })
+
   return (
     <div className="app" inert={serverDown}>
       <header className="toolbar">
@@ -629,7 +710,7 @@ export default function App() {
             </option>
           ))}
         </select>
-        {mode === 'security' ? null : isLive ? (
+        {mode !== 'security' && isLive && (
           <>
             <button className={`btn${paused ? ' warn' : ''}`} onClick={togglePause} title="Pause live updates">
               {paused ? `▶ Resume${missed ? ` (${missed} new)` : ''}` : '❚❚ Pause'}
@@ -646,19 +727,13 @@ export default function App() {
               />
               Auto-scroll
             </label>
-            <button className="btn" onClick={newCapture} title="Close the current capture file and start a new one">
-              New capture
-            </button>
           </>
-        ) : (
-          <button className="btn danger" onClick={deleteSession}>Delete file</button>
         )}
         </>
         )}
-        <span className="spacer" />
-        {mode === 'traffic' && (
-        <>
-        <button className="btn" onClick={() => fileInput.current?.click()}>Import HAR</button>
+        <button className="btn" {...toolMenuButton('capture')}>
+          Capture ▾
+        </button>
         <input
           ref={fileInput}
           type="file"
@@ -670,21 +745,14 @@ export default function App() {
             e.target.value = ''
           }}
         />
-        <a className="btn" href={api.harURL(view, debFilter)} download>Export HAR</a>
-        </>
-        )}
+        <span className="spacer" />
         <button
           className={`btn${scopeActive(scope) ? ' active-scope' : ''}`}
-          onClick={() => setPanel('scope')}
-          title="Choose which URLs are recorded"
+          {...toolMenuButton('settings')}
+          title={scopeActive(scope) ? 'A scope is active: only matching URLs are recorded' : undefined}
         >
-          Scope{scope && scopeActive(scope) ? ` (${scope.include.length + scope.exclude.length})` : ''}
+          ⚙ Settings{scopeActive(scope) ? ' •' : ''} ▾
         </button>
-        <button className="btn" onClick={() => openCaptureRules()} title="Choose MIME types that are not captured">
-          Capture rules
-        </button>
-        <button className="btn" onClick={() => setPanel('modules')}>Modules</button>
-        <button className="btn primary" onClick={() => setPanel('setup')}>Setup</button>
       </header>
 
       {mode === 'traffic' && (
@@ -889,6 +957,17 @@ export default function App() {
 
       {panel === 'scope' && <ScopePanel onClose={() => setPanel('')} onSaved={scopeChanged} />}
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menuItems} onClose={() => setMenu(null)} />}
+      {toolMenu && (
+        <ContextMenu
+          x={toolMenu.x}
+          y={toolMenu.y}
+          items={toolMenu.kind === 'capture' ? captureItems : settingsItems}
+          onClose={() => {
+            setToolMenu(null)
+            toolMenu.anchor.focus()
+          }}
+        />
+      )}
       {noteEdit && (
         <NoteDialog
           count={noteEdit.ids.length}
