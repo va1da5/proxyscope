@@ -576,6 +576,47 @@ func TestModules(t *testing.T) {
 	}
 }
 
+func TestJSONCharsetModule(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds wasm modules")
+	}
+	e := newEnv(t, nil)
+	buildModule(t, "json-charset", e.cfg.ModulesDir)
+	e.mods.Scan(context.Background())
+
+	// Answers with the content type in X-Reply-Type; the body is the one it received.
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", r.Header.Get("X-Reply-Type"))
+		io.WriteString(w, r.Header.Get("Content-Type"))
+	}))
+	defer up.Close()
+
+	for in, want := range map[string]string{
+		"application/json":                     "application/json; charset=utf-8",
+		"Application/JSON;":                    "Application/JSON; charset=utf-8",
+		"application/json; profile=x":          "application/json; profile=x; charset=utf-8",
+		"application/json; Charset=iso-8859-1": "application/json; Charset=iso-8859-1",
+		"application/json-seq":                 "application/json-seq",
+		"text/plain":                           "text/plain",
+	} {
+		req, _ := http.NewRequest("POST", up.URL, strings.NewReader("{}"))
+		req.Header.Set("Content-Type", in)
+		req.Header.Set("X-Reply-Type", in)
+		res, err := e.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if string(b) != want {
+			t.Errorf("request %q: upstream got %q, want %q", in, b, want)
+		}
+		if got := res.Header.Get("Content-Type"); got != want {
+			t.Errorf("response %q: client got %q, want %q", in, got, want)
+		}
+	}
+}
+
 func BenchmarkProxyRoundTrip(b *testing.B) {
 	t := &testing.T{}
 	e := newEnv(t, nil)
@@ -592,4 +633,47 @@ func BenchmarkProxyRoundTrip(b *testing.B) {
 			res.Body.Close()
 		}
 	})
+}
+
+// Another machine that uses the proxy must not reach ProxyScope's own API, not even to read.
+func TestOwnAPIIsClosedToOtherMachines(t *testing.T) {
+	e := newEnv(t, nil)
+	got := ""
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { got = "reached, header " + r.Header.Get("X-ProxyScope") })
+	ui, other := httptest.NewServer(h), httptest.NewServer(h)
+	defer ui.Close()
+	defer other.Close()
+	e.cfg.UIListen = strings.TrimPrefix(ui.URL, "http://")
+	_, port, _ := net.SplitHostPort(e.cfg.UIListen)
+	send := func(from, base string) int {
+		got = ""
+		req := httptest.NewRequest("GET", base+"/api/x", nil)
+		req.RemoteAddr = from
+		req.Header.Set("X-ProxyScope", "1")
+		res := httptest.NewRecorder()
+		e.proxy.ServeHTTP(res, req)
+		return res.Code
+	}
+	const remote = "192.0.2.7:1234"
+	for _, host := range []string{"127.0.0.1:", "127.0.0.1:0", "127.0.0.2:", "LocalHost:", "x.localhost:", "0.0.0.0:", "[::1]:", "[::ffff:127.0.0.1]:"} {
+		if code := send(remote, "http://"+host+port); code != http.StatusForbidden || got != "" {
+			t.Errorf("%s%s from another machine: %d %s", host, port, code, got)
+		}
+	}
+	if send(remote, other.URL); got != "reached, header " {
+		t.Errorf("another server on this machine: %q", got)
+	}
+	for _, from := range []string{"127.0.0.1:1234", "[::1]:1234"} {
+		if send(from, ui.URL); got != "reached, header 1" {
+			t.Errorf("from %s: %q", from, got)
+		}
+	}
+	up, err := net.Dial("tcp", e.cfg.UIListen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	if !e.proxy.isUI(up) {
+		t.Error("a tunnel to the API is not recognized")
+	}
 }

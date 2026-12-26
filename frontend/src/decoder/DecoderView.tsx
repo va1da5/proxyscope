@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { CopyButton } from '../components/CopyButton'
 import { OPS, detect, opById } from './codecs'
 import type { Step } from './codecs'
 import type { DecoderStep } from './SelectionDecoder'
@@ -45,23 +46,6 @@ function OpSelect({ value, onChange, placeholder }: { value: string; onChange: (
         </optgroup>
       ))}
     </select>
-  )
-}
-
-function CopyBtn({ text }: { text: string }) {
-  const [done, setDone] = useState('')
-  return (
-    <button
-      className="btn small"
-      onClick={() =>
-        navigator.clipboard.writeText(text).then(
-          () => setDone('Copied'),
-          () => setDone('Copy failed'),
-        ).finally(() => setTimeout(() => setDone(''), 1200))
-      }
-    >
-      {done || 'Copy'}
-    </button>
   )
 }
 
@@ -145,7 +129,7 @@ export default function DecoderView({ seed }: { seed?: { input: string; steps: D
             <h3>Input</h3>
             <span className="muted small">{input.length.toLocaleString()} chars</span>
             <span className="spacer" />
-            <CopyBtn text={input} />
+            <CopyButton text={input} />
             <button className="btn small" onClick={() => setState({ input: '', steps: [] })} disabled={!input && !steps.length}>
               Clear all
             </button>
@@ -186,7 +170,7 @@ export default function DecoderView({ seed }: { seed?: { input: string; steps: D
                 {r.output !== undefined && (
                   <>
                     <span className="muted small">{r.output.length.toLocaleString()} chars</span>
-                    <CopyBtn text={r.output} />
+                    <CopyButton text={r.output} />
                     <button
                       className="btn small"
                       onClick={() => setState({ input: r.output!, steps: [] })}

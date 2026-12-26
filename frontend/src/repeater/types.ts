@@ -12,6 +12,8 @@ export interface SendRequest {
   record?: boolean
   runId?: string
   tags?: string[]
+  /** Exchange whose captured headers are reused; only in scripts launched by the assistant. */
+  from?: number
 }
 
 /** A response from /api/repeat/send. */

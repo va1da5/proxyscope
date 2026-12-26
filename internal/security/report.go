@@ -203,7 +203,8 @@ type ActiveSettings struct {
 
 var defaultMethods = []string{"GET", "HEAD", "OPTIONS"}
 
-func (a ActiveSettings) methods() []string {
+// EffectiveMethods returns the methods probes may use, the defaults when none are set.
+func (a ActiveSettings) EffectiveMethods() []string {
 	if len(a.Methods) == 0 {
 		return defaultMethods
 	}

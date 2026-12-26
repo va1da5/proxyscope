@@ -122,3 +122,12 @@ func TestVersionCleanup(t *testing.T) {
 		t.Fatalf("components: %+v", cs)
 	}
 }
+
+func TestDistroFromServerComment(t *testing.T) {
+	for _, os := range []string{"Red Hat Enterprise Linux", "Rocky Linux", "AlmaLinux", "Alpine", "CentOS"} {
+		x := ex{url: "https://a.example/", status: 200, respH: []string{"Server: Apache/2.4.37 (" + os + ")"}}.build()
+		if cs := detectComponents(x, nil); len(cs) != 1 || !cs[0].Distro {
+			t.Errorf("%s: %+v", os, cs)
+		}
+	}
+}

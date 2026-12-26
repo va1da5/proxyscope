@@ -4,7 +4,6 @@ package analytics
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,19 +11,14 @@ import (
 	"mime/multipart"
 	"net"
 	"net/url"
-	"slices"
 	"sort"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"proxyscope/internal/capture"
 )
 
 const (
-	// DefaultScan is the scan limit when the caller does not choose one: at most this many
-	// request bodies and this many responses (for fingerprinting) are read from disk.
-	DefaultScan  = 3000
 	topValues    = 20
 	maxValueLen  = 200
 	maxDistinct  = 1000 // distinct values tracked per parameter
@@ -60,44 +54,48 @@ type Node struct {
 	Name     string  `json:"name"`
 	Count    int     `json:"count"`
 	Children []*Node `json:"children,omitempty"`
-	kids     map[string]*Node
+	// Refs and Dead count referenced URLs at or below this node that were not captured, and that
+	// don't exist. State is the node's own link state, "" when no link needs attention.
+	Refs  int    `json:"refs,omitempty"`
+	Dead  int    `json:"dead,omitempty"`
+	State string `json:"state,omitempty"`
+	kids  map[string]*Node
 }
 
 type Report struct {
 	// Domains always covers all given exchanges so the UI can offer them as scopes.
-	Domains     []Domain `json:"domains"`
-	Total       int      `json:"total"` // exchanges inside the domain scope
-	GetParams   []Param  `json:"getParams"`
-	PostParams  []Param  `json:"postParams"`
-	BodyScanned int      `json:"bodyScanned"`
-	BodySkipped int      `json:"bodySkipped"` // request bodies over the scan limit
-	Mime        []Mime   `json:"mime"`
-	Tree        []*Node  `json:"tree"`
-	// Tech is passively fingerprinted from a sample of recent responses per host.
-	Tech        []HostTech `json:"tech"`
-	TechScanned int        `json:"techScanned"`
-	TechSkipped int        `json:"techSkipped"` // responses not fingerprinted because of the scan limit
-	Limit       int        `json:"limit"`       // scan limit used; 0 = everything
-	GeneratedAt int64      `json:"generatedAt"` // unix millis
-	Cached      bool       `json:"cached"`      // set by the API when served from its cache
+	Domains    []Domain `json:"domains"`
+	Total      int      `json:"total"` // exchanges inside the domain scope
+	GetParams  []Param  `json:"getParams"`
+	PostParams []Param  `json:"postParams"`
+	Mime       []Mime   `json:"mime"`
+	Tree       []*Node  `json:"tree"`
+	// Tech is passively fingerprinted from requests and responses.
+	Tech  []HostTech `json:"tech"`
+	Links Links      `json:"links"`
+	// Pending exchanges are not indexed yet: body parameters, technologies and links don't cover them.
+	Pending int `json:"pending"`
 }
 
-// Build aggregates items. domain, when set, limits everything except
-// Domains to that host and its subdomains. limit caps how many request bodies and how
-// many responses are read (0 = all). load reads a full exchange.
-// Scanning stops early when ctx is cancelled.
-func Build(ctx context.Context, items []capture.Summary, domain string, limit int, load func(uint64) (*capture.Exchange, error)) Report {
+// Build aggregates items using the facts extracted from each exchange. domain, when set, limits
+// everything except Domains to that host and its subdomains. all is the whole session: it decides
+// which referenced URLs were captured, whatever items is filtered to. inScope, when set, tells which
+// URLs belong to the user's scope; otherwise links to captured hosts are listed.
+func Build(items, all []capture.Summary, domain string, inScope func(rawURL string) bool, facts map[uint64]*Facts, checks map[string]Check) Report {
 	domain = strings.ToLower(strings.TrimSpace(domain))
+	inDomain := func(host string) bool {
+		return domain == "" || host == domain || strings.HasSuffix(host, "."+domain)
+	}
 	doms := map[string]map[string]int{}
 	get, post := map[string]*Param{}, map[string]*Param{}
 	mimes := map[string]*Mime{}
 	root := &Node{}
-	var withBody []uint64
-	type sample struct{ html, other, auth []uint64 }
-	samples := map[string]*sample{}
-	r := Report{Domains: []Domain{}, Mime: []Mime{}, Limit: limit, GeneratedAt: time.Now().UnixMilli()}
+	links := linkFinder{targets: map[string]*linkTarget{}}
+	fp := fingerprinter{inScope: map[string]bool{}}
+	r := Report{Domains: []Domain{}, Mime: []Mime{}}
 
-	for _, su := range items {
+	for i := range items {
+		su := &items[i]
 		host := hostname(su.Host)
 		if host == "" {
 			continue
@@ -107,10 +105,17 @@ func Build(ctx context.Context, items []capture.Summary, domain string, limit in
 			doms[reg] = map[string]int{}
 		}
 		doms[reg][host]++
-		if domain != "" && host != domain && !strings.HasSuffix(host, "."+domain) {
+		f := facts[su.ID]
+		if f != nil {
+			links.add(su, f.Refs) // pages on other domains may link into this one
+		}
+		if !inDomain(host) {
 			continue
 		}
 		r.Total++
+		if f == nil {
+			r.Pending++
+		}
 		if su.Kind == "tunnel" {
 			continue
 		}
@@ -119,23 +124,17 @@ func Build(ctx context.Context, items []capture.Summary, domain string, limit in
 		for _, kv := range strings.Split(query, "&") {
 			if kv != "" {
 				k, v, _ := strings.Cut(kv, "=")
-				add(get, k, v)
+				add(get, k, v, 1)
+			}
+		}
+		if f != nil {
+			for _, p := range f.Params {
+				add(post, p.K, p.V, p.N)
 			}
 		}
 		addPath(root, host, path)
 		if su.Status > 0 {
-			s := samples[host]
-			if s == nil {
-				s = &sample{}
-				samples[host] = s
-			}
-			if authPathRe.MatchString(path) {
-				s.auth = append(s.auth, su.ID)
-			} else if strings.Contains(strings.ToLower(su.ContentType), "html") {
-				s.html = append(s.html, su.ID)
-			} else {
-				s.other = append(s.other, su.ID)
-			}
+			fp.inScope[host] = true
 			t := strings.ToLower(su.ContentType)
 			if t == "" {
 				t = "(none)"
@@ -148,64 +147,25 @@ func Build(ctx context.Context, items []capture.Summary, domain string, limit in
 			m.Count++
 			m.Bytes += su.RespSize
 		}
-		if su.ReqSize > 0 {
-			withBody = append(withBody, su.ID)
-		}
 	}
-
-	// Most recent bodies first matter most; keep the tail when over the cap.
-	if n := len(withBody) - limit; limit > 0 && n > 0 {
-		r.BodySkipped = n
-		withBody = withBody[n:]
-	}
-	for _, id := range withBody {
-		if ctx.Err() != nil {
-			break
-		}
-		ex, err := load(id)
-		if err != nil {
-			continue
-		}
-		r.BodyScanned++
-		bodyParams(&ex.Request.Message, func(k, v string) { add(post, k, v) })
-	}
-
-	fp := fingerprinter{inScope: map[string]bool{}}
-	hosts := make([]string, 0, len(samples))
-	queues := map[string][]uint64{}
-	for h, s := range samples {
-		hosts = append(hosts, h)
-		fp.inScope[h] = true
-		// Auth-looking first, then HTML, then the rest; newest first within each.
-		queues[h] = slices.Concat(newestFirst(s.auth), newestFirst(s.html), newestFirst(s.other))
-	}
-	sort.Strings(hosts)
-	// Round-robin over hosts so a small limit still covers every host.
-	for round := 0; ctx.Err() == nil; round++ {
-		more := false
-		for _, host := range hosts {
-			q := queues[host]
-			if round >= len(q) {
-				continue
-			}
-			more = true
-			if ctx.Err() != nil {
-				break
-			}
-			if limit > 0 && r.TechScanned >= limit {
-				r.TechSkipped++
-				continue
-			}
-			r.TechScanned++
-			if ex, err := load(q[round]); err == nil {
-				fp.scan(host, ex)
-			}
-		}
-		if !more {
-			break
+	// Newest first, so evidence points at recent traffic.
+	for i := len(items) - 1; i >= 0; i-- {
+		if f, host := facts[items[i].ID], hostname(items[i].Host); f != nil && fp.inScope[host] && items[i].Status > 0 {
+			fp.add(host, f)
 		}
 	}
 	r.Tech = fp.report()
+
+	captured := map[string]bool{}
+	for i := range all {
+		captured[hostname(all[i].Host)] = true
+	}
+	r.Links = links.report(root, inDomain, func(host, rawURL string) bool {
+		if inScope != nil {
+			return inScope(rawURL)
+		}
+		return captured[host]
+	}, newCapturedStatus(all), checks)
 
 	for reg, hosts := range doms {
 		d := Domain{Name: reg}
@@ -231,12 +191,6 @@ func Build(ctx context.Context, items []capture.Summary, domain string, limit in
 	finish(root)
 	r.Tree = append([]*Node{}, root.Children...) // never null in JSON
 	return r
-}
-
-func newestFirst(ids []uint64) []uint64 {
-	out := slices.Clone(ids)
-	slices.Reverse(out)
-	return out
 }
 
 func hostname(h string) string {
@@ -265,22 +219,28 @@ func Registrable(host string) string {
 	return strings.Join(l[len(l)-n:], ".")
 }
 
-func add(m map[string]*Param, k, v string) {
+// clip shortens a long parameter value, keeping it valid UTF-8.
+func clip(v string) string {
+	if len(v) <= maxValueLen {
+		return v
+	}
+	cut := maxValueLen
+	for cut > 0 && !utf8.RuneStart(v[cut]) {
+		cut--
+	}
+	return v[:cut] + "…"
+}
+
+func add(m map[string]*Param, k, v string, n int) {
 	p := m[k]
 	if p == nil {
 		p = &Param{Name: k, vals: map[string]int{}}
 		m[k] = p
 	}
-	p.Count++
-	if len(v) > maxValueLen {
-		cut := maxValueLen
-		for cut > 0 && !utf8.RuneStart(v[cut]) {
-			cut--
-		}
-		v = v[:cut] + "…"
-	}
+	p.Count += n
+	v = clip(v)
 	if _, ok := p.vals[v]; ok || len(p.vals) < maxDistinct {
-		p.vals[v]++
+		p.vals[v] += n
 	}
 }
 
@@ -341,8 +301,8 @@ func finish(n *Node) {
 	sort.Slice(n.Children, func(i, j int) bool { return n.Children[i].Name < n.Children[j].Name })
 }
 
-// bodyParams emits the parameters of a urlencoded, multipart or JSON body.
-func bodyParams(m *capture.Message, emit func(k, v string)) {
+// BodyParams emits the parameters of a urlencoded, multipart or JSON body.
+func BodyParams(m *capture.Message, emit func(k, v string)) {
 	body, err := capture.DecodeBody(m.Body, capture.Get(m.Headers, "Content-Encoding"))
 	if err != nil || len(body) == 0 {
 		return

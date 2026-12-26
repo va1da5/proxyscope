@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"proxyscope/internal/analytics"
 	"proxyscope/internal/capture"
 	"proxyscope/internal/repeater"
 	"proxyscope/internal/store"
@@ -141,7 +142,6 @@ type softNotFound struct {
 
 var (
 	hrefRe    = regexp.MustCompile(`(?i)\b(?:href|src|action|data-url|formaction)\s*=\s*["']?([^"'\s<>]+)`)
-	jsRouteRe = regexp.MustCompile("[\"'`](/[A-Za-z0-9_\\-./:{}\\[\\]]{1,200}|https?://[A-Za-z0-9.\\-:]+/[A-Za-z0-9_\\-./:{}\\[\\]]{0,200})[\"'`?]")
 	paramSeg  = regexp.MustCompile(`^(?::\w+|\{\w+\}|\[\w+\])$`)
 	robotsRe  = regexp.MustCompile(`(?im)^\s*(?:dis)?allow\s*:\s*(\S+)`)
 	siteMapRe = regexp.MustCompile(`(?im)^\s*sitemap\s*:\s*(\S+)`)
@@ -295,7 +295,7 @@ func (d *discoverer) extract(base *url.URL, ct, body string) []candidate {
 			}
 		}
 	case strings.Contains(ct, "javascript") && slices.Contains(srcs, "js"):
-		for _, m := range jsRouteRe.FindAllStringSubmatch(body[:min(len(body), maxRetireBody)], 2000) {
+		for _, m := range analytics.JSRouteRe.FindAllStringSubmatch(body[:min(len(body), maxRetireBody)], 2000) {
 			r := m[1]
 			if strings.HasPrefix(r, "//") || strings.Contains(r, "${") {
 				continue
@@ -402,7 +402,7 @@ func (d *discoverer) fetchAll(ctx context.Context, cands []candidate) ([]fetched
 	d.mu.Lock()
 	for _, c := range cands {
 		u, err := url.Parse(c.url)
-		if err != nil || staticExt[strings.ToLower(path.Ext(u.Path))] || destructive(u) {
+		if err != nil || staticExt[strings.ToLower(path.Ext(u.Path))] || Destructive(u) {
 			continue
 		}
 		if k := pageKey(u); !d.known[k] {

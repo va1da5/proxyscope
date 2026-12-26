@@ -46,6 +46,12 @@ func MarksPath(capturePath string) string { return capturePath + ".marks.json" }
 // FindingsPath returns the security findings sidecar path for a capture file.
 func FindingsPath(capturePath string) string { return capturePath + ".findings.json" }
 
+// IndexPath returns the analytics index sidecar path for a capture file.
+func IndexPath(capturePath string) string { return capturePath + ".index" }
+
+// ArtifactsPath returns the artifacts sidecar path for a capture file.
+func ArtifactsPath(capturePath string) string { return capturePath + ".artifacts.json" }
+
 type marksFile struct {
 	Version int             `json:"version"`
 	Marks   map[string]Mark `json:"marks"` // keyed by decimal exchange ID

@@ -2,16 +2,26 @@ package analytics
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"proxyscope/internal/capture"
 )
+
+// buildFrom extracts the facts of every item load knows and builds the report.
+func buildFrom(items []capture.Summary, domain string, load func(uint64) (*capture.Exchange, error)) Report {
+	facts := map[uint64]*Facts{}
+	for _, su := range items {
+		if ex, err := load(su.ID); err == nil {
+			ex.ID = su.ID
+			facts[su.ID] = extract(ex)
+		}
+	}
+	return Build(items, items, domain, nil, facts, nil)
+}
 
 func TestBuild(t *testing.T) {
 	bodies := map[uint64]capture.Message{
@@ -35,12 +45,12 @@ func TestBuild(t *testing.T) {
 		{ID: 5, Kind: "tunnel", Host: "other.co.uk:443"},
 	}
 
-	r := Build(context.Background(), items, "", 0, load)
+	r := buildFrom(items, "", load)
 	if len(r.Domains) != 2 || r.Domains[0].Name != "example.com" || r.Domains[0].Count != 4 || r.Domains[1].Name != "other.co.uk" {
 		t.Fatalf("domains: %+v", r.Domains)
 	}
-	if r.Total != 5 || r.BodyScanned != 3 {
-		t.Fatalf("total %d scanned %d", r.Total, r.BodyScanned)
+	if r.Total != 5 || r.Pending != 2 { // 1 and 5 have no record to read
+		t.Fatalf("total %d pending %d", r.Total, r.Pending)
 	}
 	if r.GetParams[0].Name != "id" || r.GetParams[0].Count != 2 || r.GetParams[0].Distinct != 2 {
 		t.Fatalf("get: %+v", r.GetParams)
@@ -67,14 +77,14 @@ func TestBuild(t *testing.T) {
 		t.Fatalf("tree: %+v", r.Tree[0])
 	}
 
-	r = Build(context.Background(), items, "API.example.com", 0, load)
+	r = buildFrom(items, "API.example.com", load)
 	if r.Total != 3 || len(r.Domains) != 2 || len(r.GetParams) != 0 || len(r.Tree) != 1 {
 		t.Fatalf("scoped: total %d domains %d get %d tree %d", r.Total, len(r.Domains), len(r.GetParams), len(r.Tree))
 	}
 }
 
 func TestEmptyIsNotNull(t *testing.T) {
-	b, _ := json.Marshal(Build(context.Background(), nil, "", 0, nil))
+	b, _ := json.Marshal(Build(nil, nil, "", nil, nil, nil))
 	if bytes.Contains(b, []byte("null")) {
 		t.Fatalf("empty report has null: %s", b)
 	}
@@ -93,50 +103,10 @@ func TestRegistrable(t *testing.T) {
 
 func TestTruncateKeepsUTF8(t *testing.T) {
 	m := map[string]*Param{}
-	add(m, "k", strings.Repeat("a", maxValueLen-1)+"é") // é straddles the cut
+	add(m, "k", strings.Repeat("a", maxValueLen-1)+"é", 1) // é straddles the cut
 	for v := range m["k"].vals {
 		if !utf8.ValidString(v) || v != strings.Repeat("a", maxValueLen-1)+"…" {
 			t.Fatalf("bad truncation: %q", v)
 		}
-	}
-}
-
-func TestBuildStopsWhenCancelled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	called := false
-	load := func(uint64) (*capture.Exchange, error) { called = true; return nil, errors.New("x") }
-	Build(ctx, []capture.Summary{{ID: 1, Kind: "http", Host: "a.com", ReqSize: 1}}, "", 0, load)
-	if called {
-		t.Fatal("loaded a body after cancel")
-	}
-}
-
-func TestScanLimit(t *testing.T) {
-	var items []capture.Summary
-	for i := uint64(1); i <= 10; i++ {
-		host := "big.com"
-		if i == 1 {
-			host = "small.com" // oldest exchange, on its own host
-		}
-		items = append(items, capture.Summary{ID: i, Kind: "http", Host: host, Path: "/", Status: 200, ReqSize: 1})
-	}
-	var loaded []uint64
-	load := func(id uint64) (*capture.Exchange, error) {
-		loaded = append(loaded, id)
-		return &capture.Exchange{ID: id}, nil
-	}
-	r := Build(context.Background(), items, "", 3, load)
-	if r.BodyScanned != 3 || r.BodySkipped != 7 || r.TechScanned != 3 || r.TechSkipped != 7 || r.Limit != 3 {
-		t.Fatalf("limit 3: %+v", r)
-	}
-	// bodies: newest 3 (8,9,10); responses: round-robin starting with each host's newest.
-	if want := []uint64{8, 9, 10, 10, 1, 9}; !slices.Equal(loaded, want) {
-		t.Fatalf("loaded %v, want %v", loaded, want)
-	}
-	loaded = nil
-	r = Build(context.Background(), items, "", 0, load)
-	if r.BodyScanned != 10 || r.TechScanned != 10 || r.TechSkipped != 0 || len(loaded) != 20 {
-		t.Fatalf("unlimited: %+v loaded %d", r, len(loaded))
 	}
 }

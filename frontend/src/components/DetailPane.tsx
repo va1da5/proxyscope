@@ -3,6 +3,8 @@ import { api } from '../api'
 import type { BodyView, Detail, Frame, Header } from '../api'
 import { formatBytes, formatDateTime, formatDuration, statusClass, toCurl } from '../format'
 import { BodyViewer } from './BodyViewer'
+import { CopyButton } from './CopyButton'
+import { tabKeys } from './tabKeys'
 import { useSearchHighlight } from '../searchHighlight'
 
 type Tab = 'request' | 'response' | 'messages' | 'timing'
@@ -79,7 +81,22 @@ function Frames({ session, id, version }: { session: string; id: number; version
   return (
     <div className="frames">
       {frames.map((f, i) => (
-        <div key={i} className={`frame ${f.dir}`} onClick={() => setOpen(open === i ? null : i)}>
+        <div
+          key={i}
+          className={`frame ${f.dir}`}
+          role="button"
+          tabIndex={0}
+          aria-expanded={open === i}
+          onClick={() => {
+            // Selecting part of a message must not collapse it.
+            if (window.getSelection()?.isCollapsed !== false) setOpen(open === i ? null : i)
+          }}
+          onKeyDown={(e) => {
+            if (e.key !== 'Enter' && e.key !== ' ') return
+            e.preventDefault()
+            setOpen(open === i ? null : i)
+          }}
+        >
           <span className="f-dir" title={f.dir === 'send' ? 'client → server' : 'server → client'}>
             {f.dir === 'send' ? '↑' : '↓'}
           </span>
@@ -145,7 +162,6 @@ export function DetailPane({ session, id, framesVersion, onClose, onIgnoreMime, 
   const matches = useSearchHighlight(rootRef, search ?? null, key)
   const [res, setRes] = useState<{ key: string; detail?: Detail; error?: string }>({ key: '' })
   const [tab, setTab] = useState<Tab>('response')
-  const [curlCopied, setCurlCopied] = useState(false)
 
   useEffect(() => {
     const ac = new AbortController()
@@ -191,12 +207,6 @@ export function DetailPane({ session, id, framesVersion, onClose, onIgnoreMime, 
   if (d.kind === 'websocket') tabs.push('messages')
   tabs.push('timing')
 
-  const copyCurl = async () => {
-    await navigator.clipboard.writeText(toCurl(d))
-    setCurlCopied(true)
-    setTimeout(() => setCurlCopied(false), 1200)
-  }
-
   return (
     <div className="detail" ref={rootRef}>
       <div className="detail-head">
@@ -228,7 +238,7 @@ export function DetailPane({ session, id, framesVersion, onClose, onIgnoreMime, 
           {d.tags.map((t) => <span key={t} className="tag">{t}</span>)}
         </div>
       )}
-      <div className="tabs" role="tablist">
+      <div className="tabs" role="tablist" aria-label="Exchange details" onKeyDown={tabKeys}>
         {tabs.map((t) => (
           <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? 'on' : ''} onClick={() => setTab(t)}>
             {t === 'messages' ? 'Messages' : t[0].toUpperCase() + t.slice(1)}
@@ -242,7 +252,7 @@ export function DetailPane({ session, id, framesVersion, onClose, onIgnoreMime, 
               <span className="muted">{d.request.proto}</span>
               <span className="spacer" />
               {d.kind !== 'tunnel' && (
-                <button className="btn small" onClick={copyCurl}>{curlCopied ? 'Copied' : 'Copy as cURL'}</button>
+                <CopyButton text={() => toCurl(d)} label="Copy as cURL" />
               )}
             </div>
             <QueryTable url={d.request.url} />

@@ -120,7 +120,7 @@ export function SaveScriptDialog({ tab, mode, onClose, onSaved }: Props) {
   const path = `${dir || 'data/scripts'}/${trimmed || '…'}.json`
 
   return (
-    <Modal title={title} onClose={onClose}>
+    <Modal title={title} onClose={onClose} dirty={touched}>
       <form className="save-dialog" onSubmit={submit}>
         <p className="muted">
           {mode === 'save-as' && tab.savedName ? (
@@ -186,7 +186,7 @@ export function SaveScriptDialog({ tab, mode, onClose, onSaved }: Props) {
           unencrypted, readable only by your user.
         </p>
 
-        {error && <div className="notice err">Could not save: {error}</div>}
+        {error && <div className="notice err" role="alert">Could not save: {error}</div>}
 
         <div className="modal-actions">
           <span className="spacer" />

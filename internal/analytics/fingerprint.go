@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	maxHTMLScan = 512 << 10
-	maxVersions = 5
+	maxHTMLScan  = 512 << 10
+	maxVersions  = 5
+	maxWPPlugins = 200 // plugins and themes listed per page
 )
 
 // Tech is one technology seen on a host.
@@ -19,7 +20,7 @@ type Tech struct {
 	Category string   `json:"category"`
 	Name     string   `json:"name"`
 	Versions []string `json:"versions"`
-	Count    int      `json:"count"`    // sampled responses showing it
+	Count    int      `json:"count"`    // responses showing it
 	Evidence string   `json:"evidence"` // first direct match, or "implied by X"
 	ID       uint64   `json:"id"`       // exchange holding Evidence (0 when implied)
 	Implied  bool     `json:"implied"`
@@ -145,13 +146,44 @@ var known = map[string]prod{
 	"astro":                    {"Static site generator", "Astro", nil},
 	"hexo":                     {"Static site generator", "Hexo", nil},
 	"vuepress":                 {"Static site generator", "VuePress", []string{"JS library:Vue.js"}},
+	"vitepress":                {"Static site generator", "VitePress", []string{"JS library:Vue.js"}},
+	"starlight":                {"Static site generator", "Starlight", []string{"Static site generator:Astro"}},
+	"eleventy":                 {"Static site generator", "Eleventy", nil},
+	"mkdocs":                   {"Static site generator", "MkDocs", nil},
+	"gitbook":                  {"Static site generator", "GitBook", nil},
+	"kong":                     {"API gateway", "Kong", nil},
+	"apisix":                   {"API gateway", "Apache APISIX", nil},
+	"daphne":                   {"App server", "Daphne", []string{"Language:Python"}},
+	"aiohttp":                  {"App server", "aiohttp", []string{"Language:Python"}},
+	"basehttp":                 {"App server", "Python http.server", []string{"Language:Python"}},
+	"simplehttp":               {"App server", "Python http.server", []string{"Language:Python"}},
+	"undertow":                 {"App server", "Undertow", []string{"Language:Java"}},
+	"akka-http":                {"App server", "Akka HTTP", []string{"Language:Java"}},
+	"swoole-http-server":       {"App server", "Swoole", []string{"Language:PHP"}},
+	"frankenphp":               {"App server", "FrankenPHP", []string{"Language:PHP"}},
+	"ibm_http_server":          {"Web server", "IBM HTTP Server", nil},
+	"restify":                  {"Framework", "Restify", []string{"Language:Node.js"}},
+	"minio":                    {"Hosting", "MinIO", []string{"Language:Go"}},
+	"couchdb":                  {"Database", "CouchDB", []string{"Language:Erlang/Elixir"}},
+	"keycdn-engine":            {"CDN", "KeyCDN", nil},
+	"ddos-guard":               {"WAF", "DDoS-Guard", nil},
+	"strapi":                   {"CMS", "Strapi", []string{"Language:Node.js"}},
+	"directus":                 {"CMS", "Directus", []string{"Language:Node.js"}},
+	"payload":                  {"CMS", "Payload", []string{"Language:Node.js"}},
+	"discourse":                {"CMS", "Discourse", []string{"Framework:Ruby on Rails", "Language:Ruby"}},
+	"dokuwiki":                 {"CMS", "DokuWiki", []string{"Language:PHP"}},
+	"blogger":                  {"CMS", "Blogger", nil},
+	"framer":                   {"CMS", "Framer", nil},
+	"woocommerce":              {"CMS plugin", "WooCommerce", []string{"CMS:WordPress", "Language:PHP"}},
+	"elementor":                {"CMS plugin", "Elementor", []string{"CMS:WordPress", "Language:PHP"}},
+	"wpml":                     {"CMS plugin", "WPML", []string{"CMS:WordPress", "Language:PHP"}},
 }
 
 // osHints maps a lowercase substring of a Server comment or version suffix to an OS.
 var osHints = []struct{ sub, os string }{
 	{"ubuntu", "Ubuntu"}, {"debian", "Debian"}, {"deb", "Debian"}, {"centos", "CentOS"},
 	{"red hat", "Red Hat Enterprise Linux"}, {"rhel", "Red Hat Enterprise Linux"}, {".el", "Red Hat Enterprise Linux"},
-	{"fedora", "Fedora"}, {"amazon", "Amazon Linux"}, {"suse", "SUSE"}, {"alpine", "Alpine Linux"},
+	{"rocky", "Rocky Linux"}, {"almalinux", "AlmaLinux"}, {"fedora", "Fedora"}, {"amazon", "Amazon Linux"}, {"suse", "SUSE"}, {"alpine", "Alpine Linux"},
 	{"win64", "Windows"}, {"win32", "Windows"}, {"windows", "Windows"},
 	{"freebsd", "FreeBSD"}, {"openbsd", "OpenBSD"}, {"darwin", "macOS"}, {"unix", "Unix"},
 }
@@ -159,8 +191,13 @@ var osHints = []struct{ sub, os string }{
 type rule struct {
 	cat, name string
 	header    string         // response header to inspect ("" for body rules)
-	cookie    *regexp.Regexp // matched against Set-Cookie names
-	re        *regexp.Regexp // matched against the header value or HTML body; group 1 = version
+	cookie    *regexp.Regexp // matched against cookie names
+	path      *regexp.Regexp // matched against the URL path of a request that succeeded
+	re        *regexp.Regexp // matched against the header value or body; group 1 = version
+	kw        string         // text the body must contain for re to match: checking it first is much faster
+	ct        string         // body rules: Content-Type substrings, any of them ("" = html)
+	req       bool           // look at the request's header or body, not the response's
+	redact    bool           // the header value is a credential: mask it in the evidence
 	implies   []string
 }
 
@@ -279,12 +316,14 @@ var (
 		rx(`(?i)<meta[^>]+name=["']generator["'][^>]+content=["']([^"']+)`),
 		rx(`(?i)<meta[^>]+content=["']([^"']+)["'][^>]+name=["']generator["']`),
 	}
-	nameVersionRe = rx(`^(.*?)[\s/]+v?(\d[\w.\-]*)`)
+	nameVersionRe = rx(`^(.*?)[\s/-]+v?(\d[\w.\-]*)`)
+	// "Jetty(9.4.43.v20210629)" holds a version where others have a comment.
+	parenVersionRe = rx(`([A-Za-z])\((\d+(?:\.\d+)+)[^)]*\)`)
 )
 
 type fingerprinter struct {
 	byHost map[string]*hostAcc
-	// inScope hosts may be credited with an identity provider their pages call (via Origin/Referer).
+	// inScope hosts may be credited with an external service their pages call (via Origin/Referer).
 	inScope map[string]bool
 }
 
@@ -305,18 +344,37 @@ func (f *fingerprinter) host(h string) *hostAcc {
 	return a
 }
 
-// scan fingerprints one exchange's response.
-func (f *fingerprinter) scan(host string, ex *capture.Exchange) {
-	if !ex.HasResponse {
-		return
-	}
+// add credits host with the technologies of one exchange.
+func (f *fingerprinter) add(host string, facts *Facts) {
 	a := f.host(host)
 	a.scanned++
+	for _, h := range facts.Tech {
+		id := facts.ID
+		if h.Implied {
+			id = 0
+		}
+		a.add(h.Cat, h.Name, h.Ver, h.Evidence, id, h.Implied)
+	}
+	if facts.Svc != "" {
+		f.creditApp(host, facts)
+	}
+}
+
+// techHits fingerprints one exchange. svc is the identity provider or third-party service the request
+// went to, if any, and app the host[:port] of the page that sent it there.
+func techHits(ex *capture.Exchange) (hits []Hit, svc service, app string) {
+	if !ex.HasResponse {
+		return nil, service{}, ""
+	}
+	// Clone: a substring would keep the whole body in memory.
+	hit := func(h Hit) {
+		hits = append(hits, Hit{h.Cat, strings.Clone(h.Name), strings.Clone(h.Ver), strings.Clone(h.Evidence), h.Implied})
+	}
 	rec := func(cat, name, ver, evidence string, implies []string) {
-		a.add(cat, name, ver, evidence, ex.ID, false)
+		hit(Hit{cat, name, ver, evidence, false})
 		for _, im := range implies {
 			c, n, _ := strings.Cut(im, ":")
-			a.add(c, n, "", "implied by "+name, 0, true)
+			hit(Hit{c, n, "", "implied by " + name, true})
 		}
 	}
 	hs := ex.Response.Headers
@@ -326,18 +384,41 @@ func (f *fingerprinter) scan(host string, ex *capture.Exchange) {
 			products(h.Name+": "+h.Value, h.Value, strings.EqualFold(h.Name, "server"), rec)
 		}
 	}
+	u, err := url.Parse(ex.Request.URL)
+	if err != nil {
+		u = &url.URL{}
+	}
+	// A failed request, or one the active scan guessed, says nothing about what the path belongs to.
+	pathOK := ex.Response.Status < 400 && !contains(ex.Tags, "probe")
+	reqText, resText := textOf(&ex.Request.Message), textOf(&ex.Response.Message)
 	for _, r := range rules {
+		msg, text := &ex.Response.Message, resText
+		if r.req {
+			msg, text = &ex.Request.Message, reqText
+		}
 		switch {
+		case r.path != nil:
+			if pathOK && r.path.MatchString(u.Path) {
+				rec(r.cat, r.name, "", "path "+short(u.Path), r.implies)
+			}
 		case r.header != "":
-			for _, h := range hs {
+			for _, h := range msg.Headers {
 				if !strings.EqualFold(h.Name, r.header) {
 					continue
 				}
-				if r.re == nil {
-					rec(r.cat, r.name, "", h.Name+": "+short(h.Value), r.implies)
-				} else if m := r.re.FindStringSubmatch(h.Value); m != nil {
-					rec(r.cat, r.name, group1(m), h.Name+": "+short(h.Value), r.implies)
+				ver := ""
+				if r.re != nil {
+					m := r.re.FindStringSubmatch(h.Value)
+					if m == nil {
+						continue
+					}
+					ver = group1(m)
 				}
+				v := short(h.Value)
+				if r.redact {
+					v = mask(h.Value)
+				}
+				rec(r.cat, r.name, ver, h.Name+": "+v, r.implies)
 			}
 		case r.cookie != nil:
 			for _, h := range hs {
@@ -349,24 +430,66 @@ func (f *fingerprinter) scan(host string, ex *capture.Exchange) {
 					rec(r.cat, r.name, "", "Set-Cookie: "+strings.TrimSpace(name), r.implies)
 				}
 			}
+			// Browsers also send cookies that a sibling subdomain or another port set, so a cookie in
+			// the request is only a hint.
+			for _, h := range ex.Request.Headers {
+				if !strings.EqualFold(h.Name, "Cookie") {
+					continue
+				}
+				for _, c := range strings.Split(h.Value, ";") {
+					name, _, _ := strings.Cut(strings.TrimSpace(c), "=")
+					if r.cookie.MatchString(name) {
+						hit(Hit{r.cat, r.name, "", "sent Cookie: " + name, true})
+					}
+				}
+			}
+		default:
+			if !text.is(r.ct) || !strings.Contains(text.body, r.kw) {
+				continue
+			}
+			if loc := r.re.FindStringSubmatchIndex(text.body); loc != nil {
+				ver := ""
+				if len(loc) > 3 && loc[2] >= 0 {
+					ver = text.body[loc[2]:loc[3]]
+				}
+				ev := short(text.body[loc[0]:loc[1]])
+				if text.is("") { // text around a match in JSON or scripts may hold secrets
+					ev = snippet(text.body, loc[0], loc[1])
+				}
+				rec(r.cat, r.name, ver, "body: "+ev, r.implies)
+			}
 		}
 	}
-	if idp := f.auth(ex, rec); idp != "" {
-		f.creditApp(host, idp, ex)
+	html := ""
+	if resText.is("") {
+		html = resText.body
 	}
-	if !strings.Contains(strings.ToLower(capture.Get(hs, "Content-Type")), "html") {
-		return
+	serviceHits(hs, html, hit)
+	if idp := auth(ex, resText.body, rec); idp != "" {
+		svc = service{"Identity provider", idp}
+	} else if s, ok := serviceOf(u.Hostname()); ok {
+		svc = s
+		rec(s.cat, s.name, "", "request to "+u.Host, nil)
 	}
-	body, err := capture.DecodeBody(ex.Response.Body, capture.Get(hs, "Content-Encoding"))
-	if err != nil || len(body) == 0 {
-		return
+	// Following a link to a service's site is not using it. Sign-in does work by opening pages.
+	link := svc.cat != "Identity provider" && capture.Get(ex.Request.Headers, "Sec-Fetch-Dest") == "document"
+	if svc.name != "" && !link {
+		from := capture.Get(ex.Request.Headers, "Origin")
+		if from == "" || from == "null" {
+			from = capture.Get(ex.Request.Headers, "Referer")
+		}
+		if u, err := url.Parse(from); err == nil {
+			app = u.Host
+		}
 	}
-	if len(body) > maxHTMLScan {
-		body = body[:maxHTMLScan]
-	}
-	html := string(body)
+	pageHits(html, rec)
+	return hits, svc, app
+}
+
+// pageHits reads the generator tags of a page and the WordPress plugins and themes it loads.
+func pageHits(html string, rec func(cat, name, ver, evidence string, implies []string)) {
 	for _, re := range generatorRe {
-		if m := re.FindStringSubmatch(html); m != nil {
+		for _, m := range re.FindAllStringSubmatch(html, 10) { // plugins add their own tags
 			gen := strings.TrimSpace(m[1])
 			name, ver := gen, ""
 			if v := nameVersionRe.FindStringSubmatch(gen); v != nil {
@@ -377,43 +500,62 @@ func (f *fingerprinter) scan(host string, ex *capture.Exchange) {
 				p = prod{"Generator", name, nil}
 			}
 			rec(p.cat, p.name, ver, `<meta name="generator" content="`+short(gen)+`">`, p.implies)
-			break
 		}
 	}
-	for _, r := range rules {
-		if r.header != "" || r.cookie != nil {
-			continue
-		}
-		if loc := r.re.FindStringSubmatchIndex(html); loc != nil {
-			ver := ""
-			if len(loc) > 3 && loc[2] >= 0 {
-				ver = html[loc[2]:loc[3]]
-			}
-			rec(r.cat, r.name, ver, "body: "+snippet(html, loc[0], loc[1]), r.implies)
+	seen := map[string]bool{}
+	for _, m := range wpPluginRe.FindAllStringSubmatch(html, -1) {
+		if k := m[1] + m[2]; !seen[k] && len(seen) < maxWPPlugins {
+			seen[k] = true
+			rec("CMS plugin", m[2]+map[string]string{"plugins": " (plugin)", "themes": " (theme)"}[m[1]], "", "body: "+short(m[0]), nil)
 		}
 	}
 }
 
-// creditApp records idp on the in-scope app host that sent the user to it (Origin or Referer).
-func (f *fingerprinter) creditApp(idpHost, idp string, ex *capture.Exchange) {
-	from := capture.Get(ex.Request.Headers, "Origin")
-	if from == "" || from == "null" {
-		from = capture.Get(ex.Request.Headers, "Referer")
+// text is a decoded body with the content type that tells which rules apply to it.
+type text struct{ ct, body string }
+
+func textOf(m *capture.Message) text {
+	ct := strings.ToLower(capture.Get(m.Headers, "Content-Type"))
+	for _, s := range []string{"html", "javascript", "json", "xml", "text/plain", "x-www-form-urlencoded"} {
+		if strings.Contains(ct, s) {
+			return text{ct, decoded(m, maxHTMLScan)}
+		}
 	}
-	u, err := url.Parse(from)
-	if err != nil {
+	return text{}
+}
+
+// is reports whether the text has one of the space-separated types ("" = html).
+func (t text) is(types string) bool {
+	if t.body == "" {
+		return false
+	}
+	if types == "" {
+		types = "html"
+	}
+	for _, s := range strings.Fields(types) {
+		if strings.Contains(t.ct, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// creditApp records a service on the in-scope app host whose page called it (Origin or Referer).
+func (f *fingerprinter) creditApp(svcHost string, facts *Facts) {
+	app := hostname(facts.App)
+	if app == "" || app == svcHost || !f.inScope[app] || idpOf(app) != "" {
 		return
 	}
-	app := strings.ToLower(u.Hostname())
-	if app == "" || app == idpHost || !f.inScope[app] || idpOf(app) != "" {
+	if _, ok := serviceOf(app); ok {
 		return
 	}
-	f.host(app).add("Identity provider", idp, "", "calls "+idpHost+" (Origin/Referer "+u.Host+")", ex.ID, false)
+	f.host(app).add(facts.SvcCat, facts.Svc, "", "calls "+svcHost+" (Origin/Referer "+facts.App+")", facts.ID, false)
 }
 
 // products parses "Apache/2.4.41 (Ubuntu) OpenSSL/1.1.1f PHP/7.4.3" style values.
 func products(evidence, v string, server bool, rec func(cat, name, ver, evidence string, implies []string)) {
 	evidence = short(evidence)
+	v = parenVersionRe.ReplaceAllString(v, "$1/$2")
 	for _, c := range commentRe.FindAllStringSubmatch(v, -1) {
 		if os := osHint(c[1]); os != "" {
 			rec("OS", os, "", evidence, nil)
@@ -544,7 +686,8 @@ func snippet(s string, i, j int) string {
 // fingerprinter (security uses it to match versions against vulnerability data).
 func Fingerprint(ex *capture.Exchange) []Tech {
 	var f fingerprinter
-	f.scan("", ex)
+	hits, _, _ := techHits(ex)
+	f.add("", &Facts{ID: ex.ID, Tech: hits})
 	for _, h := range f.report() {
 		return h.Tech
 	}

@@ -1,16 +1,63 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import type { ModuleStatus, Status } from '../api'
 
-export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+const FOCUSABLE = 'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary'
+
+interface ModalProps {
+  title: string
+  onClose: () => void
+  children: React.ReactNode
+  /** Has unsaved input: a click outside no longer closes it. */
+  dirty?: boolean
+  small?: boolean
+}
+
+export function Modal({ title, onClose, children, dirty, small }: ModalProps) {
+  const ref = useRef<HTMLDivElement>(null)
+  const [opener] = useState(() => document.activeElement)
+
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose()
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    const el = ref.current
+    if (!el?.contains(document.activeElement)) el?.focus()
+    return () => {
+      if (!el?.isConnected && opener instanceof HTMLElement) opener.focus({ preventScroll: true })
+    }
+  }, [opener])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      // Only the topmost dialog, e.g. a confirmation over the sessions list.
+      if ([...document.querySelectorAll('.modal')].at(-1) !== ref.current) return
+      e.preventDefault()
+      onClose()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
   }, [onClose])
+
+  // Keep Tab inside the dialog.
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key !== 'Tab') return
+    e.stopPropagation()
+    const items = [...(ref.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])].filter((x) => x.checkVisibility())
+    const active = document.activeElement
+    const wrap = e.shiftKey ? active === items[0] || active === ref.current : active === items.at(-1)
+    if (!wrap) return
+    e.preventDefault()
+    items.at(e.shiftKey ? -1 : 0)?.focus()
+  }
+
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal" role="dialog" aria-label={title} onMouseDown={(e) => e.stopPropagation()}>
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        e.stopPropagation() // may be nested in another dialog
+        if (e.target === e.currentTarget && !dirty) onClose()
+      }}
+    >
+      <div ref={ref} className={`modal${small ? ' small-modal' : ''}`} role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} onKeyDown={onKeyDown}>
         <div className="modal-head">
           <h3>{title}</h3>
           <button className="btn icon" onClick={onClose} aria-label="Close">✕</button>
@@ -48,7 +95,8 @@ export function ModulesPanel({ onClose, version }: { onClose: () => void; versio
         Drop WebAssembly modules (<code>*.wasm</code>) into <code>{data?.dir ?? '…'}</code>. Changes are picked up
         automatically.
       </p>
-      {err && <div className="notice err">{err}</div>}
+      {err && <div className="notice err" role="alert">{err}</div>}
+      {!data && !err && <div className="muted pad">Loading…</div>}
       {data && data.modules.length === 0 && <div className="muted pad">No modules loaded.</div>}
       {data && data.modules.length > 0 && (
         <table className="modules">

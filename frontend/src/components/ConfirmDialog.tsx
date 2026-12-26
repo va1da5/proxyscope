@@ -12,14 +12,15 @@ interface Props {
 /** In-app confirmation dialog (used instead of window.confirm). */
 export function ConfirmDialog({ title, children, confirmLabel, danger, onConfirm, onCancel }: Props) {
   return (
-    <Modal title={title} onClose={onCancel}>
+    <Modal title={title} onClose={onCancel} small>
       <div className="confirm-body">{children}</div>
       <div className="modal-actions">
         <span className="spacer" />
-        <button className="btn" onClick={onCancel}>
+        {/* Enter must not destroy anything by accident, so dangerous dialogs start on Cancel. */}
+        <button type="button" className="btn" onClick={onCancel} autoFocus={danger}>
           Cancel
         </button>
-        <button className={`btn ${danger ? 'danger-solid' : 'primary'}`} onClick={onConfirm} autoFocus>
+        <button type="button" className={`btn ${danger ? 'danger-solid' : 'primary'}`} onClick={onConfirm} autoFocus={!danger}>
           {confirmLabel}
         </button>
       </div>

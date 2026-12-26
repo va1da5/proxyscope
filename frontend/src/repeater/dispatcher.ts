@@ -15,6 +15,12 @@ export class Dispatcher {
   private scheduled = false
   private controllers = new Set<AbortController>()
   private closed = false
+  private path: string
+
+  /** script: the assistant's script run whose limits apply. */
+  constructor(script?: string) {
+    this.path = '/api/repeat/send' + (script ? `?script=${encodeURIComponent(script)}` : '')
+  }
 
   send(req: SendRequest): Promise<SendResult> {
     if (this.closed) return Promise.resolve(failed('stopped'))
@@ -41,7 +47,7 @@ export class Dispatcher {
     const done = new Set<number>()
     let error = 'no response from ProxyScope'
     try {
-      const res = await mfetch('/api/repeat/send', {
+      const res = await mfetch(this.path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ requests: batch.map((b) => b.req) }),

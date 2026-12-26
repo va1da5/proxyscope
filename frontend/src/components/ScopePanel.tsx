@@ -63,7 +63,7 @@ function PrefixList({
                 aria-label={`Remove ${p}`}
                 onClick={() => onChange(items.filter((_, j) => j !== i))}
               >
-                ×
+                ✕
               </button>
             </li>
           ))}
@@ -130,7 +130,7 @@ export function ScopePanel({ onClose, onSaved }: Props) {
   const shownTest = testURL.trim() && testResult?.url === testURL.trim() ? testResult : null
 
   return (
-    <Modal title="Scope" onClose={onClose}>
+    <Modal title="Scope" onClose={onClose} dirty={dirty}>
       <p className="muted">
         Scope limits which requests are recorded. Out-of-scope traffic is still forwarded, just never recorded. HTTPS
         hosts that cannot be in scope are passed through without decryption.
@@ -192,7 +192,7 @@ export function ScopePanel({ onClose, onSaved }: Props) {
         </div>
       </section>
 
-      {error && <div className="notice err">{error}</div>}
+      {error && <div className="notice err" role="alert">{error}</div>}
 
       <div className="modal-actions">
         <span className="muted small">

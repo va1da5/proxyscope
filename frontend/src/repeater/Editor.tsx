@@ -1,12 +1,13 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { EditorView, basicSetup } from 'codemirror'
 import { keymap } from '@codemirror/view'
 import { Compartment, EditorState, Prec } from '@codemirror/state'
+import type { Extension } from '@codemirror/state'
 import { javascript, javascriptLanguage } from '@codemirror/lang-javascript'
 import { oneDark } from '@codemirror/theme-one-dark'
 import { autocompletion, snippetCompletion } from '@codemirror/autocomplete'
 import { StreamLanguage } from '@codemirror/language'
-import type { StringStream } from '@codemirror/language'
+import type { LanguageDescription, StringStream } from '@codemirror/language'
 import type { Completion, CompletionContext } from '@codemirror/autocomplete'
 import { editors } from '../decoder/editors'
 
@@ -154,15 +155,19 @@ interface Props {
   value: string
   onChange: (v: string) => void
   onRun: () => void
-  /** Script editor (JavaScript) or raw HTTP request editor. */
-  language?: 'javascript' | 'http'
+  /** Script editor (JavaScript), raw HTTP request editor, or any other text. */
+  language?: 'javascript' | 'http' | 'text'
+  /** For 'text': how to highlight it; loaded when needed. */
+  syntax?: LanguageDescription | null
+  label?: string
 }
 
 const isDark = () => document.documentElement.dataset.theme === 'dark'
 
-export default function Editor({ value, onChange, onRun, language = 'javascript' }: Props) {
+export default function Editor({ value, onChange, onRun, language = 'javascript', syntax = null, label }: Props) {
   const host = useRef<HTMLDivElement>(null)
   const view = useRef<EditorView | null>(null)
+  const [highlighting] = useState(() => new Compartment())
   const cb = useRef({ onChange, onRun })
   useEffect(() => {
     cb.current = { onChange, onRun }
@@ -178,7 +183,10 @@ export default function Editor({ value, onChange, onRun, language = 'javascript'
           basicSetup,
           ...(language === 'http'
             ? [httpLanguage, autocompletion({ override: [httpCompletions] }), EditorView.lineWrapping]
-            : [javascript(), javascriptLanguage.data.of({ autocomplete: completions })]),
+            : language === 'javascript'
+              ? [javascript(), javascriptLanguage.data.of({ autocomplete: completions })]
+              : [highlighting.of([])]),
+          EditorView.contentAttributes.of(label ? { 'aria-label': label } : {}),
           Prec.highest(
             keymap.of([
               {
@@ -221,10 +229,29 @@ export default function Editor({ value, onChange, onRun, language = 'javascript'
 
   useEffect(() => {
     const v = view.current
-    if (v && v.state.doc.toString() !== value) {
-      v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: value } })
-    }
+    if (!v) return
+    const old = v.state.doc.toString()
+    const next = value.replace(/\r\n?/g, '\n') // as the editor keeps it
+    if (old === next) return
+    // Only what differs, so that the cursor and the view stay where they are.
+    const most = Math.min(old.length, next.length)
+    let from = 0
+    while (from < most && old[from] === next[from]) from++
+    let end = 0
+    while (end < most - from && old[old.length - 1 - end] === next[next.length - 1 - end]) end++
+    v.dispatch({ changes: { from, to: old.length - end, insert: next.slice(from, next.length - end) } })
   }, [value])
+
+  useEffect(() => {
+    if (language !== 'text') return
+    let current = true
+    const use = (extension: Extension) => current && view.current?.dispatch({ effects: highlighting.reconfigure(extension) })
+    if (syntax) void syntax.load().then(use, () => use([])) // without its colors the text can still be edited
+    else use([])
+    return () => {
+      current = false
+    }
+  }, [language, syntax, highlighting])
 
   return <div className="editor" ref={host} />
 }

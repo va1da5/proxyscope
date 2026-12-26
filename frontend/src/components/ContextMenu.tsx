@@ -45,6 +45,9 @@ interface Props {
 export function ContextMenu({ x, y, items, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState({ left: x, top: y })
+  const [opener] = useState(() => document.activeElement)
+  // Before onClose, so a dialog the item opens knows where focus should return to.
+  const refocus = () => opener instanceof HTMLElement && opener.focus({ preventScroll: true })
 
   useLayoutEffect(() => {
     const el = ref.current
@@ -59,21 +62,25 @@ export function ContextMenu({ x, y, items, onClose }: Props) {
 
   useEffect(() => {
     const close = (e: Event) => {
-      if (e instanceof KeyboardEvent && e.key !== 'Escape') return
+      if (e instanceof KeyboardEvent) {
+        if (e.key !== 'Escape') return
+        e.preventDefault() // handled: App must not also close the detail pane
+        if (opener instanceof HTMLElement) opener.focus({ preventScroll: true })
+      }
       if (e.type === 'mousedown' && ref.current?.contains(e.target as Node)) return
       onClose()
     }
     window.addEventListener('mousedown', close)
-    window.addEventListener('keydown', close)
+    window.addEventListener('keydown', close, true)
     window.addEventListener('blur', close)
     window.addEventListener('resize', close)
     return () => {
       window.removeEventListener('mousedown', close)
-      window.removeEventListener('keydown', close)
+      window.removeEventListener('keydown', close, true)
       window.removeEventListener('blur', close)
       window.removeEventListener('resize', close)
     }
-  }, [onClose])
+  }, [onClose, opener])
 
   const onKeyDown = (e: React.KeyboardEvent) => {
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
@@ -116,6 +123,7 @@ export function ContextMenu({ x, y, items, onClose }: Props) {
               <Swatches
                 current={it.current}
                 onPick={(c) => {
+                  refocus()
                   onClose()
                   it.onPick(c)
                 }}
@@ -131,6 +139,7 @@ export function ContextMenu({ x, y, items, onClose }: Props) {
             disabled={it.disabled}
             title={it.title}
             onClick={() => {
+              refocus()
               onClose()
               it.onSelect()
             }}

@@ -69,7 +69,7 @@ func newProber(set ActiveSettings, send SendFunc, gate func(context.Context) (bo
 	}
 	p := &prober{send: send, targets: sc, methods: map[string]bool{}, profiles: set.Profiles, primary: set.Primary,
 		interval: time.Duration(float64(time.Second) / set.rate()), gate: gate}
-	for _, m := range set.methods() {
+	for _, m := range set.EffectiveMethods() {
 		p.methods[m] = true
 	}
 	return p, nil
@@ -187,7 +187,7 @@ func activeWork(sess *store.Session, p *prober) (hosts []string, eps []endpoint)
 			hosts = append(hosts, origin)
 		}
 		ct := mediaType(su.ContentType)
-		if !p.allowed(su.Method, su.URL) || destructive(u) || staticExt[strings.ToLower(path.Ext(u.Path))] ||
+		if !p.allowed(su.Method, su.URL) || Destructive(u) || staticExt[strings.ToLower(path.Ext(u.Path))] ||
 			strings.HasPrefix(ct, "image/") || strings.HasPrefix(ct, "font/") || ct == "text/css" || strings.Contains(ct, "javascript") {
 			continue
 		}
@@ -204,7 +204,8 @@ func activeWork(sess *store.Session, p *prober) (hosts []string, eps []endpoint)
 // /account/delete…). Probing or crawling them would log the scan out or destroy test data.
 var destructivePath = regexp.MustCompile(`(?i)(?:^|[/_-])(?:log-?out|sign-?out|log-?off|sign-?off|delete|remove|destroy|unsubscribe|deactivate|revoke|disable)(?:$|[/._?-])`)
 
-func destructive(u *url.URL) bool { return destructivePath.MatchString(u.Path) }
+// Destructive reports whether requesting u may end a session or change data.
+func Destructive(u *url.URL) bool { return destructivePath.MatchString(u.Path) }
 
 // endpointKey identifies an endpoint: method, origin, path pattern and parameter names.
 func endpointKey(method string, u *url.URL) string {
@@ -226,7 +227,7 @@ func (p *prober) schemaWork(ctx context.Context, sess *store.Session, sources []
 		if perr != nil {
 			continue
 		}
-		if destructive(u) {
+		if Destructive(u) {
 			if len(op.findings) == 0 {
 				continue
 			}

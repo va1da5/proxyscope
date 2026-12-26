@@ -10,18 +10,29 @@ import { ModulesPanel, SetupPanel } from './components/Panels'
 import { CaptureRulesPanel } from './components/CaptureRulesPanel'
 import { ScopePanel } from './components/ScopePanel'
 import { ContextMenu } from './components/ContextMenu'
+import { SessionsDialog } from './components/SessionsDialog'
 import { ServerDownDialog } from './components/ServerDown'
+import { ConfirmDialog } from './components/ConfirmDialog'
+import { SplitHandle } from './components/SplitHandle'
+import { Toast } from './components/Toast'
+import { tabKeys } from './components/tabKeys'
 import type { MenuEntry } from './components/ContextMenu'
 import { scopeActionsFor, scopeActive, withPattern } from './scope'
 import { repeaterStore } from './repeater/store'
+import type { Tab } from './repeater/store'
 
 const RepeaterView = lazy(() => import('./repeater/RepeaterView'))
 const InterceptView = lazy(() => import('./intercept/InterceptView'))
 const AnalyticsView = lazy(() => import('./analytics/AnalyticsView'))
+const ArtifactsView = lazy(() => import('./artifacts/ArtifactsView'))
 const DecoderView = lazy(() => import('./decoder/DecoderView'))
 const SecurityView = lazy(() => import('./security/SecurityView'))
+const ScratchView = lazy(() => import('./scratch/ScratchView'))
+const AIView = lazy(() => import('./ai/AIView'))
+import type { AIAttachment } from './ai/AIView'
 import type { ScopeAction, ScopeTarget } from './scope'
 import { formatBytes } from './format'
+import { useDebounced } from './useDebounced'
 import { SelectionDecoder } from './decoder/SelectionDecoder'
 import type { DecoderStep } from './decoder/SelectionDecoder'
 import { loadSort, nextSort, saveSort, sortItems } from './sort'
@@ -31,8 +42,20 @@ import type { Theme } from './theme'
 
 const LIVE = 'live'
 
-const MODES = ['traffic', 'intercept', 'repeater', 'analytics', 'security', 'decoder'] as const
+const MODES = ['traffic', 'intercept', 'repeater', 'analytics', 'security', 'artifacts', 'ai', 'scratchpad', 'decoder'] as const
 type Mode = (typeof MODES)[number]
+const MODE_LABELS: Record<Mode, string> = {
+  traffic: 'Traffic',
+  intercept: 'Intercept',
+  repeater: 'Repeater',
+  analytics: 'Analytics',
+  security: 'Security',
+  artifacts: 'Artifacts',
+  ai: 'AI',
+  scratchpad: 'Scratchpad',
+  decoder: 'Decoder',
+}
+const SPLIT = { min: 0.15, max: 0.85 }
 
 function loadMode(): Mode {
   const h = location.hash.slice(1)
@@ -42,20 +65,11 @@ function loadMode(): Mode {
 function loadSplit(): number {
   try {
     const v = Number(localStorage.getItem('ps.split'))
-    if (v > 0.15 && v < 0.85) return v
+    if (v >= SPLIT.min && v <= SPLIT.max) return v
   } catch {
     /* storage unavailable */
   }
   return 0.5
-}
-
-function useDebounced<T>(value: T, ms: number): T {
-  const [v, setV] = useState(value)
-  useEffect(() => {
-    const t = setTimeout(() => setV(value), ms)
-    return () => clearTimeout(t)
-  }, [value, ms])
-  return v
 }
 
 export default function App() {
@@ -83,7 +97,12 @@ export default function App() {
   const [theme, setThemeState] = useState<Theme>(loadTheme)
   const [toolMenu, setToolMenu] = useState<{ x: number; y: number; kind: 'capture' | 'settings'; anchor: HTMLElement } | null>(null)
   const [noteEdit, setNoteEdit] = useState<{ ids: number[]; initial: string } | null>(null)
-  const [toast, setToast] = useState<{ message: string; undo?: Scope } | null>(null)
+  const [toast, setToast] = useState<{ n: number; message: string; undo?: Scope } | null>(null)
+  const showToast = useCallback((message: string, undo?: Scope) => setToast({ n: Date.now(), message, undo }), [])
+  // Closed repeater tabs that can still be reopened, newest last.
+  const [closedTabs, setClosedTabs] = useState<{ tab: Tab; index: number }[]>([])
+  const lastClosed = closedTabs.at(-1)
+  const [confirmDelete, setConfirmDelete] = useState(false)
   const [liveId, setLiveId] = useState<string>('')
   const [sessions, setSessions] = useState<SessionInfo[]>([])
   const [view, setView] = useState<string>(LIVE)
@@ -109,14 +128,29 @@ export default function App() {
   const [autoScroll, setAutoScroll] = useState(true)
   const [connected, setConnected] = useState(false)
   const [serverDown, setServerDown] = useState(false)
-  const [panel, setPanel] = useState<'' | 'modules' | 'setup' | 'capture' | 'scope'>('')
+  const [panel, setPanel] = useState<'' | 'modules' | 'setup' | 'capture' | 'scope' | 'sessions'>('')
   const [ignoreSeed, setIgnoreSeed] = useState<string | undefined>()
   const openCaptureRules = useCallback((seed?: string) => {
     setIgnoreSeed(seed)
     setPanel('capture')
   }, [])
   const [modulesVersion, setModulesVersion] = useState(0)
+  const [aiVersion, setAIVersion] = useState(0)
+  const [scratchVersion, setScratchVersion] = useState(0)
+  const [aiAttached, setAIAttached] = useState<AIAttachment | null>(null)
+  const askAI = useCallback((a: AIAttachment) => {
+    setAIAttached(a)
+    setMode('ai')
+  }, [])
   const [split, setSplit] = useState(loadSplit)
+  const savedSplit = useDebounced(split, 200)
+  useEffect(() => {
+    try {
+      localStorage.setItem('ps.split', String(savedSplit))
+    } catch {
+      /* storage unavailable */
+    }
+  }, [savedSplit])
   const [reloadKey, setReloadKey] = useState(0)
   const [sort, setSort] = useState<Sort | null>(loadSort)
   const sorted = useMemo(() => sortItems(items, sort), [items, sort])
@@ -152,13 +186,6 @@ export default function App() {
     api.intercept().then(setIcpt).catch(() => {})
   }, [refreshSessions])
 
-  // Auto-dismiss toasts.
-  useEffect(() => {
-    if (!toast) return
-    const t = setTimeout(() => setToast(null), 8000)
-    return () => clearTimeout(t)
-  }, [toast])
-
   const scopeChanged = useCallback((next: Scope) => {
     setScope(next)
     // Re-evaluate the "in scope only" view against the new rules.
@@ -170,26 +197,25 @@ export default function App() {
       try {
         const prev = await api.scope()
         if (prev[a.list].includes(a.pattern)) {
-          setToast({ message: `${a.pattern} is already in the ${a.list} list.` })
+          showToast(`${a.pattern} is already in the ${a.list} list.`)
           return
         }
         const next = await api.setScope(withPattern(prev, a.list, a.pattern))
         scopeChanged(next)
         const narrowing = a.list === 'include' && prev.include.length === 0
-        setToast({
-          message:
-            a.list === 'include'
-              ? narrowing
-                ? `Scope now only includes ${a.pattern}. Other traffic is no longer recorded.`
-                : `Added ${a.pattern} to the scope.`
-              : `Excluded ${a.pattern} from the scope.`,
-          undo: { include: prev.include, exclude: prev.exclude },
-        })
+        showToast(
+          a.list === 'include'
+            ? narrowing
+              ? `Scope now only includes ${a.pattern}. Other traffic is no longer recorded.`
+              : `Added ${a.pattern} to the scope.`
+            : `Excluded ${a.pattern} from the scope.`,
+          { include: prev.include, exclude: prev.exclude },
+        )
       } catch (e) {
         setError(String((e as Error).message))
       }
     },
-    [scopeChanged],
+    [scopeChanged, showToast],
   )
 
   const undoScope = async (prev: Scope) => {
@@ -338,6 +364,18 @@ export default function App() {
           disabled: !repeatable || (marks !== undefined && marks.ids.length > 1),
           title: repeatable ? 'Open this request as a script in the repeater' : 'Only HTTP requests can be repeated',
         },
+        ...(menu.target.id !== undefined
+          ? [
+              {
+                label: 'Ask AI…',
+                onSelect: () => {
+                  const ids = (marks?.ids ?? [menu.target.id!]).slice(0, 5)
+                  askAI({ label: ids.map((id) => `#${id}`).join(', '), exchanges: ids })
+                },
+                title: 'Attach to a chat with the assistant (at most 5 requests)',
+              },
+            ]
+          : []),
         ...(marks
           ? [
               {
@@ -362,8 +400,13 @@ export default function App() {
         { label: 'Edit scope…', onSelect: () => setPanel('scope'), separatorBefore: menuActions.length > 0 },
         {
           label: 'Copy URL',
-          onSelect: () => {
-            navigator.clipboard.writeText(menu.target.url).catch(() => {})
+          onSelect: async () => {
+            try {
+              await navigator.clipboard.writeText(menu.target.url)
+              showToast('URL copied.')
+            } catch {
+              setError('The browser did not allow copying.')
+            }
           },
         },
       ]
@@ -494,6 +537,23 @@ export default function App() {
       }
     })
     es.addEventListener('modules', () => setModulesVersion((v) => v + 1))
+    es.addEventListener('ai', () => setAIVersion((v) => v + 1))
+    es.addEventListener('scratchpad', () => setScratchVersion((v) => v + 1))
+    es.addEventListener('ai-notice', (e) => {
+      if (document.hasFocus() || !('Notification' in window) || Notification.permission !== 'granted') return
+      const { title, text } = JSON.parse((e as MessageEvent).data) as { title: string; text: string }
+      // The tag keeps several open tabs from showing it more than once.
+      const n = new Notification(title, { body: text, tag: 'proxyscope-ai' })
+      n.onclick = () => {
+        window.focus()
+        setMode('ai')
+        n.close()
+      }
+    })
+    es.addEventListener('ai-script', (e) => {
+      const { id } = JSON.parse((e as MessageEvent).data) as { id: string }
+      void import('./repeater/aiRun').then((m) => m.runAIScript(id)).catch((err: Error) => setError(err.message))
+    })
     es.addEventListener('scope', (e) => scopeChanged(JSON.parse((e as MessageEvent).data)))
     es.addEventListener('intercept', (e) => setIcpt(JSON.parse((e as MessageEvent).data)))
     return () => {
@@ -505,19 +565,21 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !panel && !noteEdit && !menu && !toolMenu) selectOnly(null)
-      const typing = document.activeElement?.matches('input, textarea, select, [contenteditable="true"]')
-      if (e.key === '/' && !typing) {
+      const typing = document.activeElement?.matches('input:not([type="checkbox"]), textarea, select, [contenteditable="true"]')
+      if (e.defaultPrevented || typing || mode !== 'traffic' || document.querySelector('.modal')) return
+      if (e.key === 'Escape') selectOnly(null) // menus and dialogs prevent the default when they take it
+      if (e.key === '/') {
         e.preventDefault()
         document.getElementById('filter-q')?.focus()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [panel, noteEdit, menu, toolMenu, selectOnly])
+  }, [mode, selectOnly])
 
   const selectSession = (id: string) => {
     selectOnly(null)
+    setAIAttached(null) // exchange numbers belong to a session
     setPaused(false)
     setAutoScroll(id === LIVE)
     setView(id)
@@ -539,6 +601,19 @@ export default function App() {
     }
   }
 
+  const resumeSession = async (id: string) => {
+    try {
+      await api.resumeSession(id)
+      refreshSessions()
+      selectSession(LIVE)
+      setPanel('')
+      showToast(`Recording continues in ${sessions.find((s) => s.id === id)?.name || id}.`)
+    } catch (e) {
+      setPanel('')
+      setError(`Could not resume the session: ${(e as Error).message}`)
+    }
+  }
+
   const pickHAR = useCallback(() => fileInput.current?.click(), [])
 
   const importHAR = async (file: File) => {
@@ -552,8 +627,8 @@ export default function App() {
   }
 
   const deleteSession = async () => {
+    setConfirmDelete(false)
     if (view === LIVE || view === liveId) return
-    if (!confirm(`Delete capture file ${view}? This cannot be undone.`)) return
     try {
       await api.deleteSession(view)
       selectSession(LIVE)
@@ -563,32 +638,15 @@ export default function App() {
     }
   }
 
-  const startDrag = (e: React.MouseEvent) => {
-    e.preventDefault()
-    const main = mainRef.current
-    if (!main) return
-    const rect = main.getBoundingClientRect()
-    const onMove = (ev: MouseEvent) => {
-      const f = Math.min(0.85, Math.max(0.15, (ev.clientX - rect.left) / rect.width))
-      setSplit(f)
-    }
-    const onUp = () => {
-      window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('mouseup', onUp)
-      setSplit((f) => {
-        try {
-          localStorage.setItem('ps.split', String(f))
-        } catch {
-          /* ignore */
-        }
-        return f
-      })
-    }
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
+  const isLive = view === LIVE || view === liveId
+
+  /** Shows an exchange in the Traffic tab; sid is its session when that may not be the current one. */
+  const showExchange = (id: number, sid?: string) => {
+    if (sid && sid !== (isLive ? liveId : view)) selectSession(sid === liveId ? LIVE : sid)
+    setMode('traffic')
+    selectOnly(id)
   }
 
-  const isLive = view === LIVE || view === liveId
   const sessionLabel = useMemo(() => {
     const others = sessions.filter((s) => s.id !== liveId)
     return others
@@ -599,7 +657,16 @@ export default function App() {
   const captureItems: MenuEntry[] = [
     ...(!fileActions ? [] : [isLive
       ? { label: 'New capture', onSelect: newCapture, title: 'Close the current capture file and start a new one' }
-      : { label: 'Delete file', onSelect: deleteSession, danger: true }]),
+      : { label: 'Resume this session', onSelect: () => resumeSession(view), title: 'Record new traffic into this capture file' }]),
+    ...(fileActions && !isLive ? [{ label: 'Delete this capture…', onSelect: () => setConfirmDelete(true), danger: true }] : []),
+    {
+      label: 'Sessions…',
+      onSelect: () => {
+        refreshSessions()
+        setPanel('sessions')
+      },
+      title: 'Name, resume and delete captures',
+    },
     ...(mode === 'traffic'
       ? [
           { label: 'Import HAR…', onSelect: pickHAR, separatorBefore: true },
@@ -619,17 +686,17 @@ export default function App() {
       label: 'Capture rules…',
       onSelect: () => openCaptureRules(),
       title: 'Choose MIME types that are not captured',
-      separatorBefore: fileActions,
+      separatorBefore: true,
     },
   ]
   const settingsItems: MenuEntry[] = [
     {
-      label: `Scope${scope && scopeActive(scope) ? ` (${scope.include.length + scope.exclude.length} rules)` : ''}`,
+      label: `Scope${scope && scopeActive(scope) ? ` (${scope.include.length + scope.exclude.length} rules)` : ''}…`,
       onSelect: () => setPanel('scope'),
       title: 'Choose which URLs are recorded',
     },
-    { label: 'Modules', onSelect: () => setPanel('modules'), separatorBefore: true },
-    { label: 'Setup', onSelect: () => setPanel('setup') },
+    { label: 'Modules…', onSelect: () => setPanel('modules'), separatorBefore: true },
+    { label: 'Setup…', onSelect: () => setPanel('setup') },
     {
       type: 'choice' as const,
       label: 'Theme',
@@ -667,34 +734,25 @@ export default function App() {
           <img src="/favicon.svg" alt="" width={20} height={20} />
           <span>ProxyScope</span>
         </div>
-        <div className="seg mode-switch" role="tablist" aria-label="View">
-          <button role="tab" aria-selected={mode === 'traffic'} className={mode === 'traffic' ? 'on' : ''} onClick={() => setMode('traffic')}>
-            Traffic
-          </button>
-          <button
-            role="tab"
-            aria-selected={mode === 'intercept'}
-            className={`${mode === 'intercept' ? 'on' : ''}${icpt?.settings.enabled ? ' icpt-live' : ''}`}
-            onClick={() => setMode('intercept')}
-            title={icpt?.settings.enabled ? `Interception is ON (${icpt.items.length} held)` : 'Interception is off'}
-          >
-            Intercept
-            {!!icpt?.items.length && <span className="badge">{icpt.items.length}</span>}
-          </button>
-          <button role="tab" aria-selected={mode === 'repeater'} className={mode === 'repeater' ? 'on' : ''} onClick={() => setMode('repeater')}>
-            Repeat
-          </button>
-          <button role="tab" aria-selected={mode === 'analytics'} className={mode === 'analytics' ? 'on' : ''} onClick={() => setMode('analytics')}>
-            Analytics
-          </button>
-          <button role="tab" aria-selected={mode === 'security'} className={mode === 'security' ? 'on' : ''} onClick={() => setMode('security')}>
-            Security
-          </button>
-          <button role="tab" aria-selected={mode === 'decoder'} className={mode === 'decoder' ? 'on' : ''} onClick={() => setMode('decoder')}>
-            Decode
-          </button>
+        <div className="seg mode-switch" role="tablist" aria-label="View" onKeyDown={tabKeys}>
+          {MODES.map((m) => {
+            const intercepting = m === 'intercept' && icpt?.settings.enabled
+            return (
+              <button
+                key={m}
+                role="tab"
+                aria-selected={mode === m}
+                className={`${mode === m ? 'on' : ''}${intercepting ? ' icpt-live' : ''}`}
+                onClick={() => setMode(m)}
+                title={m !== 'intercept' ? undefined : intercepting ? `Interception is ON (${icpt.items.length} held)` : 'Interception is off'}
+              >
+                {MODE_LABELS[m]}
+                {m === 'intercept' && !!icpt?.items.length && <span className="badge">{icpt.items.length}</span>}
+              </button>
+            )
+          })}
         </div>
-        {(mode === 'traffic' || mode === 'analytics' || mode === 'security') && (
+        {(mode === 'traffic' || mode === 'analytics' || mode === 'security' || mode === 'artifacts' || mode === 'ai') && (
         <>
         <select
           className="session-select"
@@ -703,14 +761,14 @@ export default function App() {
           onFocus={refreshSessions}
           aria-label="Capture session"
         >
-          <option value={LIVE}>● Live capture {liveId ? `(${liveId})` : ''}</option>
+          <option value={LIVE}>● Live capture {liveId ? `(${sessions.find((s) => s.id === liveId)?.name || liveId})` : ''}</option>
           {sessionLabel.map((s) => (
             <option key={s.id} value={s.id}>
-              {s.id} · {formatBytes(s.size)}
+              {s.name || s.id} · {formatBytes(s.size)}
             </option>
           ))}
         </select>
-        {mode !== 'security' && isLive && (
+        {(mode === 'traffic' || mode === 'analytics') && isLive && (
           <>
             <button className={`btn${paused ? ' warn' : ''}`} onClick={togglePause} title="Pause live updates">
               {paused ? `▶ Resume${missed ? ` (${missed} new)` : ''}` : '❚❚ Pause'}
@@ -760,6 +818,8 @@ export default function App() {
         <span className="filter-q-wrap">
           <input
             id="filter-q"
+            type="search"
+            aria-label="Filter by URL or tag"
             className="filter-q"
             placeholder={filter.regex ? 'Regex on URL or tag, e.g. /users/\\d+  ( / )' : 'Filter by URL or tag  ( / )'}
             value={filter.q}
@@ -800,6 +860,8 @@ export default function App() {
         </label>
         <input
           className="filter-host"
+          type="search"
+          aria-label="Host"
           placeholder="Host"
           value={filter.host}
           onChange={(e) => setFilter({ ...filter, host: e.target.value })}
@@ -844,27 +906,33 @@ export default function App() {
       )}
 
       {shownError && (
-        <div className="notice err banner">
+        <div className="notice err banner" role="alert">
           {shownError}
-          <button className="btn small" onClick={() => setError('')}>Dismiss</button>
+          {error ? (
+            <button className="btn small" onClick={() => setError('')}>Dismiss</button>
+          ) : (
+            <button className="btn small" onClick={() => setReloadKey((k) => k + 1)}>Retry</button>
+          )}
         </div>
       )}
 
       {mode === 'repeater' ? (
-        <Suspense fallback={<div className="main muted pad">Loading repeater…</div>}>
-          <RepeaterView onOpenExchange={openExchange} />
+        <Suspense fallback={<div className="main muted pad">Loading…</div>}>
+          <RepeaterView onOpenExchange={openExchange} onTabClosed={(tab, index) => setClosedTabs((c) => [...c, { tab, index }])} />
         </Suspense>
       ) : mode === 'analytics' ? (
         <Suspense fallback={<div className="main muted pad">Loading…</div>}>
           <AnalyticsView
             key={view}
             session={view}
+            live={isLive}
             filter={debFilter}
             onShow={(patch) => {
               setFilter((f) => ({ ...f, ...patch }))
               setMode('traffic')
             }}
             onClearFilter={() => setFilter(emptyFilter)}
+            onOpenExchange={showExchange}
           />
         </Suspense>
       ) : mode === 'security' ? (
@@ -872,11 +940,21 @@ export default function App() {
           <SecurityView
             key={view}
             session={view}
-            onOpenExchange={(id) => {
-              setMode('traffic')
-              selectOnly(id)
-            }}
+            onOpenExchange={showExchange}
+            onAskAI={askAI}
           />
+        </Suspense>
+      ) : mode === 'artifacts' ? (
+        <Suspense fallback={<div className="main muted pad">Loading…</div>}>
+          <ArtifactsView key={view} session={view} live={isLive} onOpenExchange={showExchange} />
+        </Suspense>
+      ) : mode === 'ai' ? (
+        <Suspense fallback={<div className="main muted pad">Loading…</div>}>
+          <AIView session={view} version={aiVersion} attached={aiAttached} onDetach={() => setAIAttached(null)} onOpenExchange={showExchange} />
+        </Suspense>
+      ) : mode === 'scratchpad' ? (
+        <Suspense fallback={<div className="main muted pad">Loading…</div>}>
+          <ScratchView version={scratchVersion} />
         </Suspense>
       ) : mode === 'decoder' ? (
         <Suspense fallback={<div className="main muted pad">Loading…</div>}>
@@ -887,7 +965,7 @@ export default function App() {
           <InterceptView state={icpt} scope={scope} onError={setError} />
         </Suspense>
       ) : (
-      <main className="main" ref={mainRef}>
+      <main className="main traffic" ref={mainRef}>
         <div className={`pane-list${searching ? ' searching' : ''}`} aria-busy={searching} style={{ width: selected !== null ? `${split * 100}%` : '100%' }}>
           <ExchangeList
             items={sorted}
@@ -901,11 +979,30 @@ export default function App() {
             sort={sort}
             onSort={onSort}
             onRowContextMenu={openRowMenu}
+            empty={
+              loading ? (
+                'Loading…'
+              ) : loaded.error ? (
+                'The exchanges could not be loaded.'
+              ) : activeFilters > 0 ? (
+                <>
+                  <p>No exchanges match the filters.</p>
+                  <button className="btn" onClick={() => setFilter(emptyFilter)}>Clear filters</button>
+                </>
+              ) : isLive ? (
+                <>
+                  <p>No exchanges yet. Send traffic through the proxy to see it here.</p>
+                  <button className="btn" onClick={() => setPanel('setup')}>How to set up a client</button>
+                </>
+              ) : (
+                'This capture is empty.'
+              )
+            }
           />
         </div>
         {selected !== null && (
           <>
-            <div className="divider" onMouseDown={startDrag} role="separator" aria-orientation="vertical" />
+            <SplitHandle orientation="vertical" label="Resize list and details" container={mainRef} value={split} range={SPLIT} initial={0.5} onChange={setSplit} />
             <div className="pane-detail">
               <DetailPane
                 session={view}
@@ -980,18 +1077,27 @@ export default function App() {
         />
       )}
       {serverDown && <ServerDownDialog />}
-      {toast && (
-        <div className="toast" role="status">
-          <span>{toast.message}</span>
-          {toast.undo && (
-            <button className="btn small" onClick={() => undoScope(toast.undo!)}>
-              Undo
-            </button>
-          )}
-          <button className="btn icon" aria-label="Dismiss" onClick={() => setToast(null)}>
-            ✕
-          </button>
-        </div>
+      <div className="toasts">
+        {lastClosed && (
+          <Toast
+            key={`${lastClosed.tab.id} ${closedTabs.length}`}
+            message={`Closed "${lastClosed.tab.name}"${closedTabs.length > 1 ? ` and ${closedTabs.length - 1} more` : ''}.`}
+            onUndo={() => {
+              repeaterStore.reopen(lastClosed.tab, lastClosed.index)
+              setClosedTabs((c) => c.slice(0, -1))
+            }}
+            onClose={() => setClosedTabs([])}
+          />
+        )}
+        {toast && <Toast key={toast.n} message={toast.message} onUndo={toast.undo && (() => undoScope(toast.undo!))} onClose={() => setToast(null)} />}
+      </div>
+      {confirmDelete && (
+        <ConfirmDialog title="Delete this capture?" confirmLabel="Delete" danger onCancel={() => setConfirmDelete(false)} onConfirm={deleteSession}>
+          <p>
+            <strong className="wrap-any">{sessions.find((s) => s.id === view)?.name || view}</strong> is deleted with its notes, artifacts and findings. AI chats and the audit log can still
+            hold parts of it. This cannot be undone.
+          </p>
+        </ConfirmDialog>
       )}
       <SelectionDecoder
         onOpenDecoder={(input, steps) => {
@@ -999,6 +1105,21 @@ export default function App() {
           setMode('decoder')
         }}
       />
+      {panel === 'sessions' && (
+        <SessionsDialog
+          sessions={sessions}
+          onOpen={(id) => {
+            selectSession(id)
+            setPanel('')
+          }}
+          onResume={resumeSession}
+          onChanged={(deleted) => {
+            refreshSessions()
+            if (deleted.includes(view)) selectSession(LIVE)
+          }}
+          onClose={() => setPanel('')}
+        />
+      )}
       {panel === 'capture' && <CaptureRulesPanel onClose={() => setPanel('')} seed={ignoreSeed} />}
       {panel === 'modules' && <ModulesPanel onClose={() => setPanel('')} version={modulesVersion} />}
       {panel === 'setup' && <SetupPanel onClose={() => setPanel('')} status={status} />}

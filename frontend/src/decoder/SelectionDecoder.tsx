@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { CopyButton } from '../components/CopyButton'
 import { editors } from './editors'
 import type { EditorHandle } from './editors'
 import { autoDecode, opById } from './codecs'
@@ -85,9 +86,11 @@ export function SelectionDecoder({ onOpenDecoder }: { onOpenDecoder: (input: str
   const [note, setNote] = useState('')
   const pointer = useRef({ x: 0, y: 0 })
   const openRef = useRef(open)
+  const shownRef = useRef(false)
   useEffect(() => {
     openRef.current = open
-  }, [open])
+    shownRef.current = sel !== null
+  }, [open, sel])
 
   useEffect(() => {
     const update = (e: Event) => {
@@ -110,10 +113,14 @@ export function SelectionDecoder({ onOpenDecoder }: { onOpenDecoder: (input: str
       }, 0)
     }
     const key = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setSel(null)
-        setOpen(false)
-      } else if (e.shiftKey || e.key === 'a') update(e)
+      if (e.key !== 'Escape' && (e.shiftKey || e.key === 'a')) update(e)
+    }
+    // Always registered, so it runs before the dialogs and menus opened later.
+    const escape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || !shownRef.current) return
+      e.preventDefault() // handled: what is behind the popup stays open
+      setSel(null)
+      setOpen(false)
     }
     const down = (e: MouseEvent) => {
       if (!(e.target as Element | null)?.closest?.('.sel-decoder')) {
@@ -125,11 +132,13 @@ export function SelectionDecoder({ onOpenDecoder }: { onOpenDecoder: (input: str
     document.addEventListener('mousedown', down)
     document.addEventListener('mouseup', update)
     document.addEventListener('keyup', key)
+    window.addEventListener('keydown', escape, true)
     window.addEventListener('scroll', scroll, true)
     return () => {
       document.removeEventListener('mousedown', down)
       document.removeEventListener('mouseup', update)
       document.removeEventListener('keyup', key)
+      window.removeEventListener('keydown', escape, true)
       window.removeEventListener('scroll', scroll, true)
     }
   }, [])
@@ -208,9 +217,7 @@ export function SelectionDecoder({ onOpenDecoder }: { onOpenDecoder: (input: str
         {result?.output !== undefined && <pre className="code wrap sel-out">{result.output}</pre>}
         {result?.output !== undefined && (
           <div className="sel-actions">
-            <button className="btn small" onClick={() => navigator.clipboard.writeText(result.output!).then(() => flash('Copied'), () => flash('Copy failed'))}>
-              Copy
-            </button>
+            <CopyButton text={result.output} />
             {editable && (
               <button
                 className="btn small"

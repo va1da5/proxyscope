@@ -92,7 +92,7 @@ export function CaptureRulesPanel({ onClose, seed }: Props) {
   const customPatterns = patterns.filter((p) => !presetPatterns.has(p))
 
   return (
-    <Modal title="Capture rules" onClose={onClose}>
+    <Modal title="Capture rules" onClose={onClose} dirty={dirty}>
       <p className="muted">
         Exchanges whose request or response <code>Content-Type</code> matches one of these MIME types are handled as
         selected below. Rules apply to new traffic right away. Traffic is always forwarded unchanged; only what is
@@ -141,7 +141,7 @@ export function CaptureRulesPanel({ onClose, seed }: Props) {
             <span key={p} className={`chip${customPatterns.includes(p) ? ' custom' : ''}`}>
               {p}
               <button aria-label={`Remove ${p}`} onClick={() => setPatterns((cur) => cur.filter((x) => x !== p))}>
-                ×
+                ✕
               </button>
             </span>
           ))}
@@ -173,7 +173,7 @@ export function CaptureRulesPanel({ onClose, seed }: Props) {
         </label>
       </div>
 
-      {error && <div className="notice err">{error}</div>}
+      {error && <div className="notice err" role="alert">{error}</div>}
 
       <div className="modal-actions">
         <span className="muted small">

@@ -108,7 +108,8 @@ func (st *scanState) process(ex *capture.Exchange) ([]Finding, []Component) {
 		rj = st.rj
 	}
 	fp := ex
-	if ex.HasResponse && mediaType(capture.Get(ex.Response.Headers, "Content-Type")) == "text/html" && !st.fingerprint[ex.ID] {
+	ct := mediaType(capture.Get(ex.Response.Headers, "Content-Type"))
+	if ex.HasResponse && (ct == "text/html" && !st.fingerprint[ex.ID] || strings.Contains(ct, "javascript") && !st.retire[ex.ID]) {
 		cp := *ex
 		cp.Response.Body = nil // headers and cookies only
 		fp = &cp

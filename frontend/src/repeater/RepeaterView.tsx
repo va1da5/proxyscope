@@ -2,7 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { api } from '../api'
 import type { BodyView } from '../api'
 import { BodyViewer } from '../components/BodyViewer'
-import { formatBytes, formatDuration } from '../format'
+import { formatBytes, formatDuration, csvCell, download } from '../format'
 import { describeRule, opLabels, opsFor, targetLabels } from './assertions'
 import { countItems } from './data'
 import { lastSentRequest, repeaterStore } from './store'
@@ -10,7 +10,10 @@ import { RawView } from './RawView'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { SaveScriptDialog } from './SaveScriptDialog'
 import { bodyView } from './views'
-import { DATA_FRAC, EDITOR_FRAC, SCRIPT_FRAC, DEFAULT_LAYOUT, clamp, useRepeaterLayout, useSplitDrag } from './layout'
+import { SplitHandle } from '../components/SplitHandle'
+import { tabKeys } from '../components/tabKeys'
+import { useDismiss } from '../components/useDismiss'
+import { DATA_FRAC, EDITOR_FRAC, SCRIPT_FRAC, DEFAULT_LAYOUT, useRepeaterLayout } from './layout'
 import type { RunState, ScriptDoc, Tab } from './store'
 import type { AssertionRule, AssertTarget, DataSource, ResultRow, SentExchange } from './types'
 
@@ -18,23 +21,32 @@ const Editor = lazy(() => import('./Editor'))
 
 interface Props {
   onOpenExchange: (id: number) => void
+  /** Offers to reopen the tab, also after leaving this view. */
+  onTabClosed: (tab: Tab, index: number) => void
 }
 
-export default function RepeaterView({ onOpenExchange }: Props) {
+export default function RepeaterView({ onOpenExchange, onTabClosed }: Props) {
   const state = useSyncExternalStore(repeaterStore.subscribe, repeaterStore.getState)
   const active = state.tabs.find((t) => t.id === state.activeId) ?? null
 
   return (
     <div className="repeater">
-      <div className="rep-tabs" role="tablist">
-        {state.tabs.map((t) => (
-          <div key={t.id} className={`rep-tab${t.id === state.activeId ? ' on' : ''}`} role="tab" aria-selected={t.id === state.activeId}>
-            <button className="rep-tab-name" onClick={() => repeaterStore.activate(t.id)} title={t.name}>
+      <div className="rep-tabs" role="tablist" aria-label="Repeater tabs" onKeyDown={tabKeys}>
+        {state.tabs.map((t, index) => (
+          <div key={t.id} className={`rep-tab${t.id === state.activeId ? ' on' : ''}`} role="presentation">
+            <button className="rep-tab-name" role="tab" aria-selected={t.id === state.activeId} onClick={() => repeaterStore.activate(t.id)} title={t.name}>
               {t.run && (t.run.status === 'running' || t.run.status === 'paused') && <span className="dot ok" />}
               {t.name}
             </button>
-            <button className="rep-tab-close" aria-label={`Close ${t.name}`} onClick={() => repeaterStore.close(t.id)}>
-              ×
+            <button
+              className="rep-tab-close"
+              aria-label={`Close ${t.name}`}
+              onClick={() => {
+                repeaterStore.close(t.id)
+                onTabClosed(t, index)
+              }}
+            >
+              ✕
             </button>
           </div>
         ))}
@@ -67,33 +79,38 @@ function SavedScriptsMenu() {
   const [open, setOpen] = useState(false)
   const [list, setList] = useState<{ name: string; modified: number }[] | null>(null)
   const [err, setErr] = useState('')
+  const [removing, setRemoving] = useState<string | null>(null)
   const ref = useRef<HTMLDivElement>(null)
+  useDismiss(ref, open && removing === null, () => setOpen(false))
 
   useEffect(() => {
     if (!open) return
     api
       .scripts()
-      .then(setList)
+      .then((l) => {
+        setList(l)
+        setErr('')
+      })
       .catch((e) => setErr(String(e.message ?? e)))
-    const close = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false)
-    }
-    window.addEventListener('mousedown', close)
-    return () => window.removeEventListener('mousedown', close)
   }, [open])
 
   const openScript = async (name: string) => {
-    setOpen(false)
     try {
       repeaterStore.openDoc(name, await api.getScript<ScriptDoc>(name))
+      setOpen(false)
     } catch (e) {
-      alert(`Could not open ${name}: ${(e as Error).message}`)
+      setErr(`Could not open ${name}: ${(e as Error).message}`)
     }
   }
   const remove = async (name: string) => {
-    if (!confirm(`Delete saved script "${name}"?`)) return
-    await api.deleteScript(name).catch((e) => setErr(String(e.message)))
-    setList((l) => l?.filter((s) => s.name !== name) ?? null)
+    setRemoving(null)
+    try {
+      await api.deleteScript(name)
+      setList((l) => l?.filter((s) => s.name !== name) ?? null)
+      setErr('')
+    } catch (e) {
+      setErr(`Could not delete ${name}: ${(e as Error).message}`)
+    }
   }
 
   return (
@@ -103,7 +120,7 @@ function SavedScriptsMenu() {
       </button>
       {open && (
         <div className="ctx-menu saved-list" role="menu">
-          {err && <div className="notice err">{err}</div>}
+          {err && <div className="notice err" role="alert">{err}</div>}
           {!list && !err && <div className="muted pad">Loading…</div>}
           {list?.length === 0 && <div className="muted pad">No saved scripts yet.</div>}
           {list?.map((s) => (
@@ -111,12 +128,19 @@ function SavedScriptsMenu() {
               <button role="menuitem" onClick={() => openScript(s.name)} title={`Modified ${new Date(s.modified).toLocaleString()}`}>
                 {s.name}
               </button>
-              <button className="btn icon" aria-label={`Delete ${s.name}`} onClick={() => remove(s.name)}>
+              <button className="btn icon" aria-label={`Delete ${s.name}`} title="Delete" onClick={() => setRemoving(s.name)}>
                 🗑
               </button>
             </div>
           ))}
         </div>
+      )}
+      {removing !== null && (
+        <ConfirmDialog title="Delete this saved script?" confirmLabel="Delete" danger onCancel={() => setRemoving(null)} onConfirm={() => void remove(removing)}>
+          <p>
+            <strong className="wrap-any">{removing}</strong> is deleted from the ProxyScope host. This cannot be undone. Open tabs stay as they are.
+          </p>
+        </ConfirmDialog>
       )}
     </div>
   )
@@ -135,15 +159,6 @@ function TabView({ tab, onOpenExchange }: { tab: Tab; onOpenExchange: (id: numbe
   const splitRef = useRef<HTMLDivElement>(null)
   const mainRef = useRef<HTMLDivElement>(null)
   const leftRef = useRef<HTMLDivElement>(null)
-  const dragEditor = useSplitDrag(splitRef, ({ y, height }) =>
-    setLayout({ editorFrac: clamp(y / height, EDITOR_FRAC.min, EDITOR_FRAC.max) }),
-  )
-  const dragScript = useSplitDrag(mainRef, ({ x, width }) =>
-    setLayout({ scriptFrac: clamp(x / width, SCRIPT_FRAC.min, SCRIPT_FRAC.max) }),
-  )
-  const dragData = useSplitDrag(leftRef, ({ y, height }) =>
-    setLayout({ dataFrac: clamp(y / height, DATA_FRAC.min, DATA_FRAC.max) }),
-  )
   const sideSummary = useMemo(() => {
     const src = { none: 'no data', json: 'JSON', csv: 'CSV', wordlist: 'wordlist', script: 'data()' }[tab.data.source]
     const n = tab.assertions.filter((a) => a.enabled).length
@@ -225,7 +240,7 @@ function TabView({ tab, onOpenExchange }: { tab: Tab; onOpenExchange: (id: numbe
           onChange={(e) => repeaterStore.patch(tab.id, { name: e.target.value })}
           aria-label="Tab name"
         />
-        <div className="seg mode-switch" role="tablist" aria-label="Repeater mode">
+        <div className="seg mode-switch" role="tablist" aria-label="Repeater mode" onKeyDown={tabKeys}>
           <button
             role="tab"
             aria-selected={tab.mode === 'raw'}
@@ -335,7 +350,7 @@ function TabView({ tab, onOpenExchange }: { tab: Tab; onOpenExchange: (id: numbe
           </button>
         </div>
         )}
-        {saveMsg && <span className="muted small">{saveMsg}</span>}
+        <span className="muted small" role="status">{saveMsg}</span>
         <button className="btn" onClick={() => save(false)} title={tab.savedName ? `Save to "${tab.savedName}"` : 'Save script'}>
           Save
         </button>
@@ -367,14 +382,14 @@ function TabView({ tab, onOpenExchange }: { tab: Tab; onOpenExchange: (id: numbe
               </Suspense>
             </div>
             {layout.sideOpen && (
-              <div
-                className="split-handle horizontal"
-                role="separator"
-                aria-orientation="horizontal"
-                aria-label="Resize script editor and Data & Assertions panel"
-                title="Drag to resize · double-click to reset"
-                onPointerDown={dragData}
-                onDoubleClick={() => setLayout({ dataFrac: DEFAULT_LAYOUT.dataFrac })}
+              <SplitHandle
+                orientation="horizontal"
+                label="Resize script editor and Data & Assertions panel"
+                container={leftRef}
+                value={layout.dataFrac}
+                range={DATA_FRAC}
+                initial={DEFAULT_LAYOUT.dataFrac}
+                onChange={(dataFrac) => setLayout({ dataFrac })}
               />
             )}
             <div className={`rep-side-wrap${layout.sideOpen ? '' : ' collapsed'}`}>
@@ -401,28 +416,28 @@ function TabView({ tab, onOpenExchange }: { tab: Tab; onOpenExchange: (id: numbe
           </div>
           {layout.responseOpen && (
             <>
-              <div
-                className="split-handle vertical"
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="Resize script and response panes"
-                title="Drag to resize · double-click to reset"
-                onPointerDown={dragScript}
-                onDoubleClick={() => setLayout({ scriptFrac: DEFAULT_LAYOUT.scriptFrac })}
+              <SplitHandle
+                orientation="vertical"
+                label="Resize script and response panes"
+                container={mainRef}
+                value={layout.scriptFrac}
+                range={SCRIPT_FRAC}
+                initial={DEFAULT_LAYOUT.scriptFrac}
+                onChange={(scriptFrac) => setLayout({ scriptFrac })}
               />
               <ResponsePane tab={tab} run={run} onOpenExchange={onOpenExchange} />
             </>
           )}
         </div>
         {layout.resultsOpen && (
-          <div
-            className="split-handle horizontal"
-            role="separator"
-            aria-orientation="horizontal"
-            aria-label="Resize editor and results"
-            title="Drag to resize · double-click to reset"
-            onPointerDown={dragEditor}
-            onDoubleClick={() => setLayout({ editorFrac: DEFAULT_LAYOUT.editorFrac })}
+          <SplitHandle
+            orientation="horizontal"
+            label="Resize editor and results"
+            container={splitRef}
+            value={layout.editorFrac}
+            range={EDITOR_FRAC}
+            initial={DEFAULT_LAYOUT.editorFrac}
+            onChange={(editorFrac) => setLayout({ editorFrac })}
           />
         )}
         <ResultsPanel
@@ -524,7 +539,7 @@ function DataPanel({ tab, disabled }: { tab: Tab; disabled: boolean }) {
                 📄 {d.fileName} · {formatBytes(d.fileText.length)}
               </span>
               <button className="btn icon" disabled={disabled} aria-label="Remove file" onClick={() => set({ fileName: undefined, fileText: undefined })}>
-                ×
+                ✕
               </button>
             </div>
           ) : (
@@ -646,7 +661,7 @@ function AssertionsPanel({ tab, disabled }: { tab: Tab; disabled: boolean }) {
             <input className="rule-value" value={r.value} disabled={disabled} onChange={(e) => update(r.id, { value: e.target.value })} aria-label="Expected value" />
           )}
           <button className="btn icon" disabled={disabled} aria-label="Remove assertion" onClick={() => setRules(rules.filter((x) => x.id !== r.id))}>
-            ×
+            ✕
           </button>
         </div>
       ))}
@@ -659,20 +674,6 @@ function AssertionsPanel({ tab, disabled }: { tab: Tab; disabled: boolean }) {
 const ROW_H = 26
 
 type ResultFilter = 'all' | 'failed' | 'passed'
-
-function download(name: string, type: string, content: string) {
-  const url = URL.createObjectURL(new Blob([content], { type }))
-  const a = document.createElement('a')
-  a.href = url
-  a.download = name
-  a.click()
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
-}
-
-function csvCell(v: unknown): string {
-  const s = v === undefined || v === null ? '' : String(v)
-  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
-}
 
 function exportCSV(tab: Tab, rows: ResultRow[]) {
   const head = ['index', 'item', 'method', 'url', 'status', 'time_ms', 'size', 'pass', 'failed_assertions', 'error', 'exchange_id']
@@ -775,14 +776,14 @@ function ResultsPanel({
         <span className="spacer" />
         {!collapsed && (
         <>
-        <div className="seg">
+        <div className="seg caps" role="group" aria-label="Results to show">
           {(['all', 'failed', 'passed'] as ResultFilter[]).map((f) => (
-            <button key={f} className={filter === f ? 'on' : ''} onClick={() => setFilter(f)}>
+            <button key={f} className={filter === f ? 'on' : ''} aria-pressed={filter === f} onClick={() => setFilter(f)}>
               {f}
             </button>
           ))}
         </div>
-        <button className={`btn small${showLogs ? ' active-scope' : ''}`} onClick={() => setShowLogs((s) => !s)}>
+        <button className={`btn small${showLogs ? ' active-scope' : ''}`} aria-pressed={showLogs} onClick={() => setShowLogs((s) => !s)}>
           Log ({run.logs.length})
         </button>
         <button className="btn small" disabled={!run.rows.length} onClick={() => exportCSV(tab, run.rows)}>

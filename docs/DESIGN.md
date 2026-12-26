@@ -42,6 +42,9 @@ without recompiling the proxy.
 | Repeater (added) | Scriptable resend: JS scripts in a browser worker, requests sent by the backend, data-driven runs with assertions (§9.1) |
 | Interception (added) | Hold, edit, forward or drop live requests and responses before they continue (§9.0) |
 | Analytics (added) | Aggregated view of a session: domains, site tree, parameters, MIME types, and passive technology/auth fingerprinting (§9.2) |
+| Dead links (added) | References are extracted from captured bodies; requests are only sent when the user starts a check (§9.2.2) |
+| Sessions (added) | Startup continues the last capture; `-new` starts a fresh one (§6) |
+| AI assistant (added) | OpenAI-compatible providers; per-capability switches, risky actions need approval, secrets masked by default (§9.6) |
 | Developer tools (added) | Encode/decode any selected text in place, plus a chained Decoder tab; runs entirely in the browser (§9.3) |
 
 ### 1.3 Non-goals
@@ -97,8 +100,10 @@ internal/abi/, wire/     module ABI codec and its varint/byte encoding helpers
 internal/intercept/      held-item queue, decisions, timeouts for live interception
 internal/repeater/       raw and batched request sending for the Repeat view
 internal/scripts/        saved repeater scripts on disk
+internal/scratch/        scratchpad: scripts run as processes, workspaces, triggers, manual
 internal/rules/          scope and capture-rule normalization and persistence
-internal/analytics/      session aggregation and passive fingerprinting (tech + auth)
+internal/analytics/      session aggregation, passive fingerprinting, references, per-capture index
+internal/ai/             assistant: provider client, team of agents, budgets, approvals, secret masking
 internal/api/            REST + SSE handlers
 internal/webui/          go:embed of the built frontend (dist/)
 sdk/                     Go SDK for module authors (compiled with GOOS=wasip1 GOARCH=wasm)
@@ -328,6 +333,10 @@ Record:
   preceding records remain readable.
 - Live captures go to `<data>/captures/<timestamp>.pxc`; a new file can be started
   ("rotate") from the UI at any time.
+- **Resuming**: startup continues the last live capture unless `-new` is given, and any older
+  capture can be resumed from the UI. Resuming appends; it cuts off a torn final record and
+  refuses files damaged elsewhere. The live file is locked, so two processes never write to one
+  capture. The last capture and the names users give sessions are in `captures/sessions.json`.
 
 ### 6.1 HAR interoperability
 
@@ -408,7 +417,8 @@ func main() {}
 ```
 
 The ABI is language-neutral; Rust/TinyGo/Zig modules can implement it directly.
-Example modules: `add-header`, `block-hosts` (mock 403), `tag-errors`.
+Example modules: `add-header`, `block-hosts` (mock 403), `tag-errors`, `json-charset` (adds a missing
+`charset=utf-8` to `application/json` requests and responses).
 
 ## 8. API (127.0.0.1:8081)
 
@@ -417,23 +427,40 @@ Example modules: `add-header`, `block-hosts` (mock 403), `tag-errors`.
 | `GET /api/status` | Proxy address, live session, counters (exchanges, dropped, bytes), version |
 | `GET /api/sessions` | Capture files + live session |
 | `POST /api/sessions/live/rotate` | Start a new live capture file |
+| `POST /api/sessions/{sid}/resume` | Continue recording into an older capture |
+| `PUT /api/sessions/{sid}/name` | Display name `{name}`; `""` removes it |
 | `GET /api/sessions/{sid}/exchanges?q=&method=&status=&host=&type=&body=1&regex=1&highlight=&after=&limit=` | Filtered summaries (`highlight=any` or comma-separated colors; `regex=1` treats `q` as a case-insensitive RE2 expression, 400 if invalid) |
 | `GET /api/sessions/{sid}/exchanges/{id}` | Full details (headers, decoded bodies, timing, TLS) |
 | `GET /api/sessions/{sid}/exchanges/{id}/body/{request\|response}?decode=1` | Raw/decoded body download |
 | `GET /api/sessions/{sid}/exchanges/{id}/frames` | WebSocket frames |
 | `PUT /api/sessions/{sid}/marks` | Highlight/note: `{ids, color?, note?}`. `""` clears that field; omitted fields are kept (§5.5) |
 | `GET /api/sessions/{sid}/har` | HAR export (honours the same filters) |
-| `GET /api/sessions/{sid}/analytics?<filters>&domain=&scan=&refresh=1` | Analytics report (§9.2) over the filtered exchanges; `domain` limits everything except the domain list to that host and its subdomains; `scan` = max request bodies and responses read (default 3000, `all` = no limit); `refresh=1` rebuilds a cached report |
+| `GET /api/sessions/{sid}/analytics?<filters>&domain=` | Analytics report (§9.2) over the filtered exchanges; `domain` limits everything except the domain list to that host and its subdomains; `pending` counts exchanges not indexed yet, `check` is the link check's progress |
+| `POST /api/sessions/{sid}/links/{check\|stop}?<filters>&domain=&recheck=1` | Request the unvisited links (§9.2.2), or stop |
+| `GET /api/ai`, `PUT /api/ai/settings`, `GET /api/ai/models` | Assistant (§9.6): chat, settings (never the key) and tools / settings / the provider's models |
+| `GET /api/ai/audit?q=&type=&chat=&limit=`, `GET /api/ai/audit/{id}`, `GET /api/ai/audit/file` | AI audit log: newest matches with shortened text / one record in full / the whole file |
+| `POST /api/ai/{send\|stop\|reset\|decide}` | Chat: `{session, text, exchanges, note}`; approval: `{n, decision: allow\|chat\|deny\|change, text}` |
+| `POST /api/ai/{open\|delete}`, `/{branch\|leave-out\|put-back}` | Saved chat `{id}` / question `{n}` of the open chat |
+| `GET /api/ai/chats` | Saved chats, latest first |
+| `GET /api/ai/agents/{id}` | Steps of one agent (the chat has only the coordinator's) |
+| `POST /api/ai/scripts/{id}/run`, `/result` | A tab takes an approved script, and the response stays open while it runs / returns its output |
+| `GET`/`POST /api/sessions/{sid}/notes` | Case notes / add (`id` 0), change, or remove (empty text) one: `{id, text, important}` |
+| `GET`/`POST /api/sessions/{sid}/artifacts` | Artifacts and exchanges still to search / add `{kind, name, value}` or `{remove: id}` |
+| `GET`/`POST /api/settings/artifacts` | Artifact patterns / add, change or switch one by name: `{name, kind, regex, off, remove}` |
 | `POST /api/import/har` | HAR upload → new session |
 | `DELETE /api/sessions/{sid}` | Delete a capture file (not the live one) |
-| `GET /api/events` | SSE stream: `exchange`, `frames`, `stats`, `modules` events |
+| `GET /api/events` | SSE stream: `exchange`, `frames`, `stats`, `modules`, `session`, `ai`, `ai-script` events |
 | `GET /api/modules`, `POST /api/modules/{name}/enabled` | Module list, enable/disable |
 | `GET /api/ca.pem` | Root CA certificate download |
 | `GET /api/intercept`, `PUT /api/intercept/settings` | Interception state (settings + held items) and settings |
 | `GET`/`POST /api/intercept/items/{id}` | Held item with its message / decision `{action, head, body, keepBody, interceptResponse, response}` |
 | `POST /api/intercept/forward-all`, `/drop-all` | Bulk decisions |
 | `POST /api/repeat/raw` | Raw mode: `{target, rawBase64, updateContentLength, normalizeCRLF, insecure, sni, timeoutMs, record}` → parsed response + exact sent/received bytes |
-| `POST /api/repeat/send` | Repeater batch `{requests: [...]}` → NDJSON stream `{i, result}` in completion order |
+| `POST /api/repeat/send` | Repeater batch `{requests: [...]}` → NDJSON stream `{i, result}` in completion order; `?script=<id>`: within the limits of that AI script run |
+| `GET /api/scratchpad`, `/manual` | Scripts and latest runs / the manual |
+| `GET`/`PUT`/`DELETE /api/scratchpad/scripts/{name}`, `POST …/run`, `GET`/`PUT`/`DELETE …/files/{path}` | A scratchpad script and its workspace files; `PUT` with an outdated `modified` is a 409 |
+| `POST /api/scratchpad/scripts/{name}/folder`, `/move` | Create a folder `{path}` / rename or move `{path, to}`; replaces nothing |
+| `GET /api/scratchpad/runs/{id}`, `POST …/stop` | State and output of a run |
 | `GET /api/scripts`, `GET`/`PUT`/`DELETE /api/scripts/{name}` | Saved repeater scripts |
 | `GET`/`PUT /api/settings/scope` | Scope `{include: [...], exclude: [...]}` (+ `outOfScope` counter) |
 | `POST /api/settings/scope/test` | Evaluate an unsaved scope against `{url}` → `{inScope}` |
@@ -474,8 +501,8 @@ and embedded with `go:embed`. During development, Vite proxies `/api` to the bac
 - **Detail pane** (resizable split): tabs *Request*, *Response*, *Messages*
   (WebSocket), *Timing*. Headers as tables; body viewer with pretty-printed JSON/XML,
   raw text, hex dump for binary, image preview; truncation notices; copy-as-cURL.
-- **Views**: *Traffic*, *Intercept* (§9.0), *Repeat* (§9.1), *Analytics* (§9.2) and
-  *Decoder* (§9.3). Selecting text in any view offers in-place decoding (§9.3).
+- **Views**: *Traffic*, *Intercept* (§9.0), *Repeat* (§9.1), *Analytics* (§9.2),
+  *Security* (§9.4), *AI* (§9.6) and *Decoder* (§9.3). Selecting text in any view offers in-place decoding (§9.3).
 - Light/dark theme following the OS.
 
 ### 9.0 Live interception
@@ -628,23 +655,14 @@ Lets developers resend captured requests and script data-driven request tests.
 Summarises a session so a developer can see what an application talks to and how
 (`internal/analytics`, `frontend/src/analytics`).
 
-- **Scan limit**: `scan` caps how many request bodies (for body parameters) and how many
-  responses (for fingerprinting) are read from disk; default 3000 each, or `all`. The UI
-  ("Items to scan") offers presets labelled with how long they feel (1,000 fast … all
-  "go make a tea") plus a Custom number, remembered per browser, and explains that only
-  body parameters and technologies depend on it.
-- **Live sessions** are analysed on every request, honouring the Traffic tab's filters;
-  request cancellation stops scanning early.
-- **Sessions that are no longer live** are analysed once per combination of filters,
-  domain, scan limit and scope rules, and the report is cached in memory
-  (`internal/api/analytics_cache.go`, 16 most recently used reports):
-  - The build runs detached from the request: switching tabs mid-scan does not stop it,
-    and returning joins the running build. A build that nobody waits for is cancelled
-    when a request for another combination of the same session arrives.
-  - Changing highlights/notes or deleting the session drops its cached reports;
-    *Refresh* (`refresh=1`) rebuilds one.
-  - The UI shows when the report was generated, whether it is a saved result, and how
-    much was scanned.
+- **Index** (`index.go`): what is read from an exchange's bodies (body parameters, technology
+  hits, references) is extracted once, in the background with half the CPUs, and saved next to the
+  capture as `<capture>.pxc.index`. The live capture is indexed while it records.
+- **Reports** combine these facts with the in-memory summaries, so they honour any filter
+  without reading bodies and need no cache. While `pending` > 0 the UI shows progress and
+  refreshes; it also follows a live session.
+- The index is rebuilt when its format or the extraction rules change (`factsVersion`), and can be
+  deleted safely, except that link check results are kept in it.
 - **Report contents**:
   - **Domains**: hosts grouped by registrable domain (heuristic, not the public suffix
     list), always over all filtered exchanges so they can be used as scopes.
@@ -653,8 +671,7 @@ Summarises a session so a developer can see what an application talks to and how
     search the captured URL text. Count, distinct values (capped at 1000) and the 20 most
     frequent values; values are cut at 200 characters.
   - **Body parameters**: from urlencoded, multipart (file parts shown as
-    `<file: name>`) and JSON request bodies (dotted paths, arrays as `[]`). At most the
-    most recent request bodies up to the scan limit are read; the UI shows how many were skipped.
+    `<file: name>`) and JSON request bodies (dotted paths, arrays as `[]`).
   - **MIME types**: response count and bytes per content type.
   - **Technologies**: passive fingerprinting, below.
 - **UI**: a domain sidebar picks the scope; values, paths, MIME types and hosts can be
@@ -666,21 +683,31 @@ Summarises a session so a developer can see what an application talks to and how
 Identifies each host's technology stack and authentication from traffic that was
 already captured. It never sends a request.
 
-- **Sampling**: each host's exchanges are ordered auth-looking requests first (`/login`,
-  `/oauth`, `/token`, `/saml`, `/.well-known`, …), then HTML, then the rest, newest first
-  within each. Hosts are visited round-robin until the scan limit is reached, so a small
-  limit still covers every host; the remainder is reported as `techSkipped`.
-- **Technology signals** (`fingerprint.go`):
+- **Technology signals** (`fingerprint.go`, more signatures in `signatures.go`):
   - `Server`, `X-Powered-By`, `X-Generator` product tokens, mapped to a category through
     a table of known products; unknown servers are kept under their own name.
   - The OS from `Server` comments (`(Ubuntu)`, `(Win64)`) and distro version suffixes
     (`PHP/7.4.3-4ubuntu2`).
   - Tell-tale headers (CDN, WAF, hosting, cache, gateway, framework), cookie names
     (`PHPSESSID`, `JSESSIONID`, `laravel_session`, …) and, for HTML, the generator meta
-    tag, framework/library markers with versions, and leaked debug pages (category
-    *Debug*).
+    tags (plugins add their own), framework/library markers with versions, WordPress plugins and
+    themes, default error pages that name a hidden server, and leaked debug pages (category
+    *Debug*). A plugin's `?ver=` is often WordPress' own version, so it only shows in the evidence.
+  - Scripts (jQuery, React, Vue, Next.js and Bootstrap versions, bundlers, SDKs), JSON (error formats of
+    Spring Boot, FastAPI, NestJS…, Elasticsearch banners, GraphQL, JSON-RPC) and XML (SOAP, WordPress feeds).
+  - Request headers of client libraries and tracing (htmx, Supabase, Sentry, Datadog, W3C Trace
+    Context…). Credentials among them are masked.
+  - URL paths (`.php`, `/graphql`, `/socket.io/`), only when the request succeeded and is not a probe
+    of the active scan.
+  - API styles: GraphQL, gRPC, gRPC-Web, Connect, SOAP, OData, tRPC, MCP, SSE, WebSocket and others.
+  - Cookies the browser sent are only *implied* evidence, because a sibling subdomain or another port
+    may have set them.
   - Implications (Laravel → PHP, IIS → Windows) are recorded as *implied* and replaced
     when direct evidence appears.
+- **Third-party services** (`services.go`): analytics, monitoring, payments, support, feature flags,
+  bot protection, consent, marketing, backend and AI services, by host. A service is credited to its own
+  host, to the page that loads it (`src`), and to the in-scope app whose page called it
+  (`Origin`/`Referer`); opening a link to a service's site doesn't count. Services a CSP only allows are *implied*.
 - **Auth signals** (`auth.go`), in categories *Auth*, *Identity provider* and
   *Auth warning*:
   - JWT/JWE in `Authorization`, cookies, query parameters and bodies, with `alg`
@@ -693,13 +720,28 @@ already captured. It never sends a request.
     credited to the in-scope app whose page called it (from `Origin`/`Referer`).
   - Warnings: unsigned JWT (`alg: none`), JWT with `jku`/`x5u`, credentials in the URL,
     Basic auth over plain HTTP.
-- **Result**: per host, each technology with category, versions seen, how many sampled
+- **Result**: per host, each technology with category, versions seen, how many
   responses showed it, the first piece of evidence and the exchange holding it.
   **Secrets are masked in evidence** (a short prefix and the length).
 - **UI**: a *Technologies* card with one row of category-labelled chips per host
   (warnings first and highlighted, implied entries dashed), a filter over hosts and
   technology names, copy, and an expandable table with versions, counts and evidence.
-- Rules are heuristics compiled into the binary; there is no external signature database.
+- Rules are heuristics compiled into the binary; there is no external signature database. Patterns
+  that would be slow on large bodies carry a keyword that is looked for first (`TestRuleKeywords`).
+
+#### 9.2.2 References and dead links
+
+- **Extraction** (`refs.go`): links, forms, scripts, styles and media in HTML, `url()`/`@import` in
+  CSS, and URL-like strings in scripts and JSON. References from forms, scripts and JSON are
+  marked *unsure*: they may need another method or not be links.
+- References to captured or in-scope hosts that were never captured appear in the site tree as
+  *not visited*. Other hosts are only counted.
+- **Check** (`internal/api/analytics.go`): started by the user after a dialog listing the hosts. 4
+  workers, 10 requests/s, at most 5000 URLs, HEAD then GET, no captured credentials, no redirects,
+  not recorded. Paths that may change data (`/logout`, `/delete`…) are skipped.
+- **Dead** means 404/410, or an HTML page where a file was expected (catch-all pages). No answer
+  is *unreachable*; 429 and 5xx leave a link unchecked. If nothing answers at all, nothing is
+  marked, because the network is the likely cause.
 
 ### 9.3 Developer tools: encoding and decoding
 
@@ -775,8 +817,8 @@ Lets developers read and tamper with encoded values while testing
     decoding or matching. Header rules still run per response.
   - Which exchanges get costly work is fixed before the scan, in capture order, so parallel
     workers give the same result as one: body fingerprinting goes to the first occurrence of
-    each of a host's first 50 distinct HTML URLs, and retire.js to the first occurrence of
-    each script URL.
+    each of a host's first 50 distinct HTML URLs, and retire.js and script fingerprinting to the
+    first occurrence of each script URL.
   - `scanItems` runs `workers` goroutines (setting, default 1) over windows of 4×workers
     exchanges and commits results in capture order, so `done` stays a finished prefix.
   - Measured on an 82 MiB, 300-exchange capture: 90 s before, 6.6 s with 1 worker, 4.8 s
@@ -907,6 +949,123 @@ Lets developers read and tamper with encoded values while testing
 - Not done: time-based and boolean blind injection, nested JSON and header parameters,
   out-of-band (SSRF/XXE) detection, parallel probing (only discovery runs in parallel).
 
+### 9.6 AI assistant
+
+- **Provider** (`internal/ai/client.go`): `POST {baseUrl}/chat/completions` with tools. One chat at
+  a time, not streamed. The backend makes the calls, so the key never reaches the browser.
+- **Agents** (`internal/ai/chat.go`, `agent.go`; roles in `internal/api/ai_roles.go`): the coordinator has
+  `ask_agent`, `propose_plan`, `add_note` and `free_context`. `ask_agent` runs a specialist with a fresh context
+  holding its rules, the task and the case notes, and returns its report (at most 250 words by instruction). Several asks in one
+  message run at the same time, at most three. Specialists don't call each other: they say what they need from
+  another area and the coordinator asks. A test makes sure that every tool belongs to a role.
+- **Saved chats** (`internal/ai/saved.go`): `data/ai-chats/<id>.json`, written after each question, each round of tool
+  results and each change by the user. Only the coordinator's messages are kept; specialists keep their steps. Work cut
+  off by a restart is marked as stopped, and a call without a result is dropped, since providers reject it. Approvals aren't saved.
+- **What stays in a chat**: each message knows its question. Leaving one out moves its messages aside, so budgets, clean-up
+  and the audit log need no special case. A branch is a saved copy up to a question, with a new ID and token count. Each
+  question names its capture session, as any other question may be missing. A chat made with masking off can't go on with masking on.
+- **Plans**: a question may use two specialists. More need an approved `propose_plan`, which then allows its
+  steps plus one. After a refused plan no specialist can be asked for that question. This is enforced, not left to the model.
+- **Budgets**: context thresholds apply to min(window, working budget). Data an agent hasn't read yet may exceed the
+  budget up to twice. A specialist may use a third of the question's limit and 15 requests. When there is no room for another
+  step, the last request forbids tools and asks for an answer with what is there. The check comes before a request, so
+  specialists working at the same time can exceed the question's limit by about one request each.
+- **Approvals**: one at a time across agents. The card names the agent. `EachTime` tools (scripts, plans) can't be allowed for the
+  chat, and `Prepare` binds what was shown to what runs.
+- **Scripts** (`internal/api/ai_scripts.go`, `frontend/src/repeater/aiRun.ts`): `run_script` announces the approved script
+  with an `ai-script` event, and the first tab to claim it runs it. The tab is not trusted with limits: `/api/repeat/send?script=`
+  checks host, count (at most 500) and ProxyScope's own ports for each request, doesn't follow redirects, always records, and refuses once
+  the run has ended (10 minutes at most). `send({from})` reuses captured headers on the server, so the script never sees them.
+  The worker file is served with `Content-Security-Policy: default-src 'none'`, because hiding `fetch` by name is easy to
+  get around and the UI's API could approve actions. The development server doesn't send it, so AI scripts are refused there.
+- **Artifacts** (`internal/artifacts`, `internal/api/artifacts.go`): regex patterns (22 predefined, some with a checksum test in code, up to 50 own, kept in the settings)
+  run in the background over the text of each exchange: decoded `name=value` lines for URL, form, JSON and cookie values, headers, path
+  segments, and at most 1 MB of bodies without fields. Values are unique per kind, keep their ID when patterns change, and are
+  limited to 500 per pattern, oldest seen first out. WebSocket messages, probes of the active scan and the requests the assistant sends are not searched.
+  A value is secret if its kind is (password, token, session, key, secret, card, iban, identity), if it is in a cookie, or if `Redact` would mask it where it was found, so a
+  pattern the assistant writes can't unmask anything. References `{{artifact:ID}}` are filled in by the server only in what the
+  assistant wrote, never in captured content that is resent, encoded for the URL, form or JSON they are in. In scripts only IDs in the
+  approved text work. An answer that repeats a hidden value gets the reference back, but reading that exchange later relies on `Redact`.
+  `Tool.Ask` makes a secret going to a new host, or from https to http, need approval even if the tool is allowed for the chat.
+- **Case notes** (`internal/store/notes.go`, `internal/ai/notes.go`): `<capture>.notes.json`, at most 35 of 300
+  characters, deleted with the capture. The assistant can replace its own but not the user's. Before each request an agent
+  gets the notes that are new, changed or removed since its last one, masked and marked as untrusted, so there is no bus and
+  no extra request. If a tool result that carried notes is dropped, all are sent again.
+- **Important notes**: when the coordinator answers, each important note written during the question must be named ("note 5") in its
+  answer, a task or a plan. Otherwise it is reminded once, and after that the user sees the open note. This checks that the
+  note was dealt with, not how well. An agent that raised some is marked in the graph.
+- **Tools** (`internal/api/ai_tools.go`): 32, most of them wrapping the REST handlers, so they get
+  the same validation as the UI. Tools that are off are not sent to the model. Risky ones are off
+  by default and each call waits for approve / allow for this chat / deny; the approval shows the
+  resulting request, scan targets, link hosts or held items, not only the model's arguments.
+- **Sessions**: tools work on the session the user is viewing. Each chat entry keeps its session, so
+  its `#ID` links open there, and the model is told when the user switches.
+- **Limits on tools**: captured headers and cookies are reused only on the server they came from,
+  and requests to ProxyScope's own ports are refused, since the assistant could otherwise change
+  its own permissions. A masked value used as an argument is an error. Auth profile headers are
+  never shown to it.
+- **Data navigation** (`internal/api/ai_data.go`): every list takes `offset` and `limit`, and ends with
+  how many rows there are and the next offset; a page stays under 10,000 characters, below the 12,000
+  at which the chat cuts results. `search_traffic` also filters by exact status, time, duration and
+  size, sorts, returns chosen columns, and counts with `groupBy`. `get_exchange` gives the outline of a
+  JSON body, values by path, or grep matches; `compare_exchanges` lists only differences. Unknown
+  arguments (checked before any approval) and filter values are errors that name the valid ones, since
+  ignoring them would answer another question.
+- **Instructions**: the user's text is appended to the built-in rules (`ai.Rules`) in the system message,
+  which is rebuilt for every request. Presets live in the UI (`frontend/src/ai/presets.ts`).
+- **Audit log** (`internal/ai/audit.go`): append-only JSON lines in `data/ai-audit.jsonl`, mode 0600.
+  A request repeats the whole conversation, so each message is logged once, before it is sent, and a
+  `request` record tells how many messages went out, how many old results were shortened, which tools
+  were offered, tokens and time. Replies are kept as received. It fails closed: without a log, no message is
+  sent, no risky action runs and no setting changes. The API key is never logged and the assistant has no tool to read the log.
+  A record's ID is its position in the file. Searching reads the whole file.
+- **Token use**: results are plain text rather than JSON. Tool definitions cost an agent 250 to 1,250
+  tokens per request by default (at most 1,700 with everything on). A chat ends at its token limit.
+- **Context** (`internal/ai/context.go`): tool results over 400 characters are numbered with their size, and the
+  newest message ends with the context used, the budget and the remaining tokens. The model removes
+  results or all earlier turns with `free_context`, which is always on since it changes nothing but its own
+  history; its notes stay as the arguments of that call. From 60% of the budget it is reminded, at 80% the oldest
+  results it has seen are cut until 50%, then unseen ones if the request would not fit otherwise, and what
+  still doesn't fit is not sent. Sizes are estimated
+  (four characters per token) and corrected by the provider's last count. The window is the
+  setting, else what `GET /models` reports (asked again with each message while unknown), else 32,000. Removals are
+  logged as `context` records.
+- **Masking** (`redact.go`) runs on whole bodies before they are cut. It is pattern-based, so it
+  is best effort.
+
+### 9.7 Autonomous tasks
+
+`internal/ai/auto.go`. `POST /api/ai/send` with `task: {budget, grants}` runs the coordinator in a loop that ends with its
+`finish_task` call instead of its first answer.
+
+- **Grants** are names of risky tools and last for the task. They replace the approval, `EachTime` included, but not the `Ask`
+  hook: a secret artifact going to a new host still waits. `CoveredBy` lets `scratch_run` stand for every script tool.
+- **Budget**: replaces the limits per chat and question. When it is used up, the model sums up without tools, then the user
+  decides about more. One specialist gets at most a third of the budget the user chose, or of the
+  question limit if that is more: with less, it is cut off in the middle and the next one starts from nothing.
+- **Context**: `save_progress` keeps a record in the system message. When dropping results isn't enough, `compact` removes whole
+  steps (a call together with its results), oldest first; the task stays.
+- **Idling**: an answer without a tool call gets a reminder; the third in a row ends the task.
+- **Provider errors** 429, 408, 5xx and network failures are tried again after 5 s, 20 s, 1 min and 3 min.
+- **Questions and approvals** share one queue. The `ai-notice` event lets the browser notify the user.
+
+### 9.8 Scratchpad
+
+`internal/scratch`, `internal/api/scratch.go`, `frontend/src/scratch/`. The manual, `internal/scratch/MANUAL.md`, is embedded and
+served to the UI and the assistant.
+
+- `<data>/scratchpad/<name>/script.json` holds code and settings in one file, replaced atomically. `workspace/` is the working
+  directory. The code is copied there as `script.<ext>` when it is saved and before each run, so exactly the approved version
+  runs. A copy changed by others is renamed, never used or overwritten, and the file API refuses to change the copy.
+- The UI keeps the open tabs of each script (`bench.ts`, pure functions) in memory. All editors of a group stay mounted for their undo
+  history. Highlighting comes from `@codemirror/language-data`, one lazily loaded chunk per language.
+- The shebang is read by ProxyScope, not the kernel, so scripts also run on Windows and on `noexec` mounts.
+- A run is a process group, killed as a whole at the end, on stop, at the time limit and when ProxyScope closes. On Windows,
+  processes left behind by a script that ended by itself are not found.
+- One run per script at a time. The last 1 MiB of output and the last 50 runs are kept in memory.
+- Traffic triggers listen to the `exchanges` event, which is lossy under heavy load, so a script can miss exchanges.
+- When the assistant changes the code of a script, its trigger is turned off; it can't set triggers.
+
 ## 10. Configuration
 
 | Flag | Default | Meaning |
@@ -914,6 +1073,7 @@ Lets developers read and tamper with encoded values while testing
 | `-listen` | `:8080` | Proxy listen address |
 | `-ui` | `127.0.0.1:8081` | UI/API listen address |
 | `-data` | `./data` | Data directory (captures, CA, modules, cache) |
+| `-new` | `false` | Start a new capture instead of continuing the last one |
 | `-modules` | `<data>/modules` | Module directory |
 | `-max-body` | `10MiB` | Per-body capture cap |
 | `-mitm` | `true` | Enable TLS interception |
@@ -938,6 +1098,14 @@ Lets developers read and tamper with encoded values while testing
   captured HTML/JS never executes in the UI's origin.
 - Capture files contain credentials, cookies and tokens; they are written with 0600
   permissions.
+- The scratchpad runs programs as the user, so reaching the API means running code. The scratchpad is off unless the UI
+  listens on loopback, or with `-scratchpad=false`. With a loopback UI the API accepts only `localhost` and IP addresses as `Host`,
+  against DNS rebinding. The proxy refuses requests and tunnels of other machines to the UI, also for reading, since the
+  proxy port is open to them by default. Other users of the same machine are not kept out.
+- An approved script can use the whole API, including settings and approvals of the assistant.
+- The assistant's provider receives what the assistant reads, masked by default (§9.6). Its key is in
+  `settings.json` in plain text, with 0600 permissions, and is dropped when the provider changes.
+  Captured content can try to steer the model (prompt injection); per-action approval is the defence.
 - Modules are sandboxed by WASM: no filesystem or network access, bounded execution time.
 - Fingerprinting is passive: it only reads captured exchanges. Credentials shown as
   evidence (Basic credentials, tokens, API keys) are masked.

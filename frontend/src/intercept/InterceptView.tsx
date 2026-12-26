@@ -338,7 +338,7 @@ function ItemEditor({ summary, settings, now }: { summary: InterceptItem; settin
           <Editor language="http" value={current} onChange={setText} onRun={() => decide('forward')} />
         </Suspense>
       </div>
-      {error && <div className="notice err">{error}</div>}
+      {error && <div className="notice err" role="alert">{error}</div>}
 
       {dropText !== null ? (
         <div className="icpt-drop">

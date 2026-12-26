@@ -1,15 +1,21 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
-import type { Analytics, AnalyticsHostTech, AnalyticsNode, AnalyticsParam, AnalyticsTech, Filter } from '../api'
-import { formatBytes } from '../format'
+import type { Analytics, AnalyticsHostTech, AnalyticsNode, AnalyticsParam, AnalyticsTech, BrokenLink, Filter, LinkCheck } from '../api'
+import { ConfirmDialog } from '../components/ConfirmDialog'
+import { CopyButton } from '../components/CopyButton'
+import { csvCell, download, formatBytes } from '../format'
 
 interface Props {
   session: string
+  /** Traffic is still being recorded to this session. */
+  live: boolean
   filter: Filter
   /** Opens the Traffic tab with these filter fields applied. */
   onShow: (patch: Partial<Filter>) => void
   /** Resets the Traffic tab filters. */
   onClearFilter: () => void
+  /** Shows an exchange of this session in the Traffic tab. */
+  onOpenExchange: (id: number) => void
 }
 
 /** One drill-down level. A later step overrides the same filter field of an earlier one. */
@@ -21,42 +27,14 @@ interface Step {
 
 type Drill = (label: string, patch: Partial<Filter>, domain?: string) => void
 
-const SCAN_KEY = 'proxyscope.analytics.scan'
-// Speed depends on body sizes and disk; these are rough feelings, not promises.
-const SCAN_PRESETS: [string, string][] = [
-  ['1000', '1,000 · fast'],
-  ['3000', '3,000 · default, a few seconds'],
-  ['10000', '10,000 · slower, stretch your legs'],
-  ['50000', '50,000 · take a breather'],
-  ['all', 'All · go make a tea'],
-]
-const DEFAULT_SCAN = '3000'
-
-function loadScan(): string {
-  try {
-    return validScan(localStorage.getItem(SCAN_KEY) ?? '') ?? DEFAULT_SCAN
-  } catch {
-    return DEFAULT_SCAN
-  }
-}
-
-/** Normalizes a scan limit: a positive whole number or "all"; null when invalid. */
-function validScan(v: string): string | null {
-  const t = v.trim().toLowerCase().replace(/[,\s_]/g, '')
-  if (t === 'all') return 'all'
-  return /^[1-9]\d{0,8}$/.test(t) ? t : null
-}
-
 /** The server marks values cut at 200 chars with "…"; searching the kept prefix still matches. */
 const untrunc = (v: string) => v.replace(/…$/, '')
 
-export default function AnalyticsView({ session, filter, onShow, onClearFilter }: Props) {
+export default function AnalyticsView({ session, live, filter, onShow, onClearFilter, onOpenExchange }: Props) {
   const [steps, setSteps] = useState<Step[]>([])
   const [data, setData] = useState<Analytics | null>(null)
   const [error, setError] = useState('')
   const [reload, setReload] = useState(0)
-  const [scan, setScan] = useState(loadScan)
-  const refreshNext = useRef(false)
 
   const domain = steps.findLast((s) => s.domain)?.domain ?? ''
   const patch = useMemo(() => Object.assign({}, ...steps.map((s) => s.patch)) as Partial<Filter>, [steps])
@@ -65,24 +43,38 @@ export default function AnalyticsView({ session, filter, onShow, onClearFilter }
   // domain filtering here is exact-or-subdomain; Traffic's host filter is a substring, close enough.
   const showInTraffic = () => onShow(domain && !patch.host ? { ...patch, host: domain } : patch)
 
-  const key = JSON.stringify([session, eff, domain, scan, reload])
+  const key = JSON.stringify([session, eff, domain])
   const [loadedKey, setLoadedKey] = useState('')
   const loading = loadedKey !== key
 
+  // Reports are cheap, so the view follows indexing, link checks and live traffic by asking again.
   useEffect(() => {
     const ac = new AbortController()
-    const refresh = refreshNext.current
-    refreshNext.current = false
-    api
-      .analytics(session, eff, domain, scan, refresh, ac.signal)
-      .then((d) => {
-        setData(d)
-        setError('')
-      })
-      .catch((e) => !ac.signal.aborted && setError(String(e.message ?? e)))
-      .finally(() => !ac.signal.aborted && setLoadedKey(key))
-    return () => ac.abort()
-  }, [session, eff, domain, scan, key])
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const load = () =>
+      api
+        .analytics(session, eff, domain, ac.signal)
+        .then((d) => {
+          setData(d)
+          setError('')
+          const searchesBodies = eff.body && !!eff.q
+          if (d.pending > 0 || d.check.running) timer = setTimeout(load, 700)
+          else if (live && !searchesBodies) timer = setTimeout(load, 3000)
+        })
+        .catch((e) => !ac.signal.aborted && setError(String(e.message ?? e)))
+        .finally(() => !ac.signal.aborted && setLoadedKey(key))
+    load()
+    return () => {
+      ac.abort()
+      clearTimeout(timer)
+    }
+  }, [session, live, eff, domain, key, reload])
+
+  const checkLinks = (action: 'check' | 'stop', recheck = false) =>
+    api.checkLinks(session, action, eff, domain, recheck).then(
+      () => setReload((n) => n + 1),
+      (e: Error) => setError(e.message),
+    )
 
   const activeFilters = Object.entries(filter).filter(([k, v]) => k !== 'body' && v).length
   const bytes = data?.mime.reduce((n, m) => n + m.bytes, 0) ?? 0
@@ -124,43 +116,22 @@ export default function AnalyticsView({ session, filter, onShow, onClearFilter }
           <span className="spacer" />
           {activeFilters > 0 && (
             <button className="pill" onClick={onClearFilter} title="Analytics also use the filters set on the Traffic tab. Click to clear them.">
-              {activeFilters} traffic filter{activeFilters > 1 ? 's' : ''} ×
+              {activeFilters} traffic filter{activeFilters > 1 ? 's' : ''} ✕
             </button>
           )}
           <button className="btn small" onClick={showInTraffic} title="Open the current view in the Traffic tab">
             Traffic →
           </button>
-          <ScanLimit
-            value={scan}
-            onChange={(v) => {
-              setScan(v)
-              try {
-                localStorage.setItem(SCAN_KEY, v)
-              } catch {
-                /* not remembered, still applied */
-              }
-            }}
-          />
-          <button
-            className="btn small"
-            onClick={() => {
-              refreshNext.current = true
-              setReload((n) => n + 1)
-            }}
-            disabled={loading}
-            title="Rebuild the report from the capture"
-          >
-            {loading ? 'Analyzing…' : '↻ Refresh'}
+          <button className="btn small" onClick={() => setReload((n) => n + 1)} disabled={loading}>
+            ↻ Refresh
           </button>
         </div>
 
-        {error && <div className="notice err banner">{error}</div>}
-        {data && (
-          <p className="an-note an-meta">
-            {data.cached ? 'Saved result' : 'Generated'} {new Date(data.generatedAt).toLocaleTimeString()} · read {data.bodyScanned.toLocaleString()} request bodies (for Body parameters) and {data.techScanned.toLocaleString()} responses (for Technologies),{' '}
-            {data.limit ? `up to ${data.limit.toLocaleString()} each` : 'no limit'}. Counts, hosts, GET parameters and the site tree always cover every exchange.
-            {data.cached && ' · this session is no longer live, so the result is kept until you press Refresh'}
-            {loading && scan === 'all' && ' · scanning everything, this can take a while; it keeps running if you switch tabs'}
+        {error && <div className="notice err banner" role="alert">{error}</div>}
+        {data && data.pending > 0 && (
+          <p className="an-note an-meta" role="status">
+            Reading bodies: {data.pending.toLocaleString()} of {data.total.toLocaleString()} exchanges to go. Body parameters, technologies and links fill in as it
+            proceeds. Each exchange is read only once.
           </p>
         )}
         {!data && !error && <div className="empty">Loading analytics…</div>}
@@ -176,7 +147,8 @@ export default function AnalyticsView({ session, filter, onShow, onClearFilter }
             </div>
 
             <div className="an-grid">
-              <TechCard hosts={data.tech} skipped={data.techSkipped} onDrill={drill} />
+              <TechCard hosts={data.tech} onDrill={drill} />
+              <LinksCard links={data.links} hosts={data.linkHosts} check={data.check} pending={data.pending} onCheck={checkLinks} onOpenExchange={onOpenExchange} />
               <SiteTree tree={data.tree} scoped={!!domain} onDrill={drill} />
 
               <Params
@@ -187,10 +159,6 @@ export default function AnalyticsView({ session, filter, onShow, onClearFilter }
               />
               <Params
                 title="Body parameters"
-                note={
-                  `${data.bodyScanned.toLocaleString()} request bodies scanned` +
-                  (data.bodySkipped ? ` · ${data.bodySkipped.toLocaleString()} older skipped, raise "Items to scan" to include them` : '')
-                }
                 params={data.postParams}
                 onName={(name) => drill(name, { q: name.replace(/\[\]/g, '').split('.').pop() ?? name, body: true })}
                 onValue={(name, v) => drill(`${name}: ${v}`, { q: untrunc(v), body: true })}
@@ -204,90 +172,12 @@ export default function AnalyticsView({ session, filter, onShow, onClearFilter }
   )
 }
 
-/** Scan limit picker: presets or any whole number, or "all". */
-function ScanLimit({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  const preset = SCAN_PRESETS.some(([v]) => v === value)
-  const [custom, setCustom] = useState(!preset)
-  const [text, setText] = useState(preset ? '' : value)
-  const apply = () => {
-    const v = validScan(text)
-    if (v && v !== value) onChange(v)
-    else if (!v) setText(preset ? '' : value)
-  }
-  return (
-    <span className="an-scan">
-      <label className="muted small" htmlFor="an-scan-select">
-        Items to scan
-      </label>
-      <span className="an-help">
-        <button type="button" className="an-help-btn" aria-label="What does Items to scan mean?" aria-describedby="an-scan-help">
-          ?
-        </button>
-        <span role="tooltip" id="an-scan-help" className="an-help-pop">
-          <strong>Items to scan</strong>
-          <span>How many request bodies and responses are read from the capture file.</span>
-          <span>Request bodies feed Body parameters; responses feed Technologies.</span>
-          <span>Counts, hosts, GET parameters, content types and the site tree always cover every exchange.</span>
-          <span>Higher numbers find more but take longer. Sessions that are no longer live keep the result, so you only wait once.</span>
-        </span>
-      </span>
-      <select
-        id="an-scan-select"
-        value={custom ? 'custom' : value}
-        onChange={(e) => {
-          const v = e.target.value
-          setCustom(v === 'custom')
-          if (v !== 'custom') onChange(v)
-        }}
-      >
-        {SCAN_PRESETS.map(([v, label]) => (
-          <option key={v} value={v}>
-            {label}
-          </option>
-        ))}
-        <option value="custom">{!preset ? `Custom · ${Number(value).toLocaleString()}` : 'Custom…'}</option>
-      </select>
-      {custom && (
-        <input
-          className="an-search"
-          inputMode="numeric"
-          placeholder="e.g. 20000"
-          value={text}
-          autoFocus={preset}
-          onChange={(e) => setText(e.target.value)}
-          onBlur={apply}
-          onKeyDown={(e) => e.key === 'Enter' && apply()}
-          aria-label="Custom number of items to scan"
-          aria-invalid={text !== '' && validScan(text) === null}
-        />
-      )}
-    </span>
-  )
-}
-
 function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="an-stat">
       <div className="an-stat-value">{value}</div>
       <div className="an-stat-label">{label}</div>
     </div>
-  )
-}
-
-/** Copies lines (no counts) to the clipboard, one per line. */
-function CopyButton({ lines, what }: { lines: () => string[]; what: string }) {
-  const [state, setState] = useState<'' | 'ok' | 'err'>('')
-  const copy = () => {
-    navigator.clipboard.writeText(lines().join('\n')).then(
-      () => setState('ok'),
-      () => setState('err'),
-    )
-    setTimeout(() => setState(''), 1200)
-  }
-  return (
-    <button className="btn small" onClick={copy} title={`Copy ${what} to the clipboard, one per line`}>
-      {state === 'ok' ? 'Copied' : state === 'err' ? 'Copy failed' : 'Copy'}
-    </button>
   )
 }
 
@@ -325,9 +215,9 @@ function DomainSidebar({
         <span className="an-side-title">Domains</span>
         <span className="muted small">{data?.domains.length ?? 0}</span>
         <span className="spacer" />
-        <CopyButton what="hosts" lines={() => domains.flatMap((d) => d.hosts.map((h) => h.name).filter((h) => !needle || h.includes(needle)))} />
+        <CopyButton title="Copy hosts to the clipboard, one per line" text={() => domains.flatMap((d) => d.hosts.map((h) => h.name).filter((h) => !needle || h.includes(needle))).join('\n')} />
       </div>
-      <input className="an-search" placeholder="Search hosts" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search hosts" />
+      <input type="search" className="an-search" placeholder="Search hosts" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search hosts" />
       <ul className="an-domains">
         <li>
           <button className={`an-row${domain === '' ? ' on' : ''}`} onClick={() => onScope('')}>
@@ -435,13 +325,11 @@ function MimeCard({ mime, onDrill }: { mime: Analytics['mime']; onDrill: Drill }
 
 function Params({
   title,
-  note,
   params,
   onName,
   onValue,
 }: {
   title: string
-  note?: string
   params: AnalyticsParam[]
   onName: (name: string) => void
   onValue: (name: string, value: string) => void
@@ -459,15 +347,15 @@ function Params({
         {params.length > 0 && (
           <input
             className="an-search"
+            type="search"
             placeholder="Filter"
             value={q}
             onChange={(e) => setQ(e.target.value)}
             aria-label={`Filter ${title}`}
           />
         )}
-        {params.length > 0 && <CopyButton what="parameter names" lines={() => shown.map((p) => p.name)} />}
+        {params.length > 0 && <CopyButton title="Copy parameter names to the clipboard, one per line" text={() => shown.map((p) => p.name).join('\n')} />}
       </header>
-      {note && <p className="an-note">{note}</p>}
       {params.length === 0 ? (
         <p className="an-note">None seen.</p>
       ) : (
@@ -562,15 +450,25 @@ function treeLines(tree: AnalyticsNode[], needle: string): string[] {
   return out
 }
 
+type TreeShow = 'all' | 'visited' | 'broken'
+const treeShows: Record<TreeShow, (n: AnalyticsNode) => boolean> = {
+  all: () => true,
+  visited: (n) => n.count > 0,
+  broken: (n) => !!n.dead,
+}
+const stateLabel = { unvisited: 'not visited', exists: 'not visited, checked: exists', dead: 'broken', unreachable: 'unreachable' }
+
 function SiteTree({ tree, scoped, onDrill }: { tree: AnalyticsNode[]; scoped: boolean; onDrill: Drill }) {
   const [open, setOpen] = useState<ReadonlySet<string>>(() => new Set())
   const [q, setQ] = useState('')
+  const [show, setShow] = useState<TreeShow>('all')
   const needle = q.toLowerCase()
 
   const rows = useMemo(() => {
     const out: TreeRow[] = []
     // Returns whether n or a descendant matches the search.
     const walk = (n: AnalyticsNode, host: string, path: string, depth: number, into: TreeRow[]): boolean => {
+      if (!treeShows[show](n)) return false
       const key = host + path
       const self = !needle || key.toLowerCase().includes(needle)
       const kids: TreeRow[] = []
@@ -585,7 +483,7 @@ function SiteTree({ tree, scoped, onDrill }: { tree: AnalyticsNode[]; scoped: bo
     }
     for (const n of tree) walk(n, n.name, '', 0, out)
     return out
-  }, [tree, open, needle])
+  }, [tree, open, needle, show])
 
   const setMany = (keys: string[], on: boolean) =>
     setOpen((s) => {
@@ -602,7 +500,10 @@ function SiteTree({ tree, scoped, onDrill }: { tree: AnalyticsNode[]; scoped: bo
     return keys
   }
   const toggle = (k: string) => setMany([k], !open.has(k))
-  const drillRow = (r: TreeRow) => onDrill(r.host + r.path, r.path ? { q: r.path } : {}, r.host)
+  const drillRow = (r: TreeRow) => 
+    r.node.count > 0 || !r.path
+      ? onDrill(r.host + r.path, r.path ? { q: r.path } : {}, r.host)
+      : onDrill(`mentions ${r.path}`, { q: r.path, body: true }) // never captured: show who refers to it
 
   return (
     <section className="an-card an-wide">
@@ -612,8 +513,16 @@ function SiteTree({ tree, scoped, onDrill }: { tree: AnalyticsNode[]; scoped: bo
           {tree.length} host{tree.length === 1 ? '' : 's'}
         </span>
         <span className="spacer" />
+        <span className="seg" role="group" aria-label="Paths to show">
+          {(['all', 'visited', 'broken'] as const).map((v) => (
+            <button key={v} className={show === v ? 'on' : ''} aria-pressed={show === v} onClick={() => setShow(v)}>
+              {v === 'all' ? 'All' : v === 'visited' ? 'Visited' : 'Broken'}
+            </button>
+          ))}
+        </span>
         <input
           className="an-search"
+          type="search"
           placeholder="Search paths"
           value={q}
           onChange={(e) => setQ(e.target.value)}
@@ -629,7 +538,7 @@ function SiteTree({ tree, scoped, onDrill }: { tree: AnalyticsNode[]; scoped: bo
         <button className="btn small" onClick={() => setOpen(new Set())}>
           Collapse all
         </button>
-        <CopyButton what="every host and path in the tree" lines={() => treeLines(tree, needle)} />
+        <CopyButton title="Copy every host and path in the tree to the clipboard, one per line" text={() => treeLines(tree, needle).join('\n')} />
       </header>
       <div className="an-tree" role="tree">
         {rows.slice(0, MAX_ROWS).map((r) => {
@@ -638,7 +547,7 @@ function SiteTree({ tree, scoped, onDrill }: { tree: AnalyticsNode[]; scoped: bo
           return (
             <div
               key={r.key}
-              className={`an-tree-row${r.depth === 0 ? ' an-tree-host' : ''}`}
+              className={`an-tree-row${r.depth === 0 ? ' an-tree-host' : ''}${r.node.count === 0 ? ' an-unvisited' : ''}`}
               role="treeitem"
               aria-expanded={branch ? expanded : undefined}
               style={{ paddingLeft: 8 + r.depth * 18 }}
@@ -660,6 +569,7 @@ function SiteTree({ tree, scoped, onDrill }: { tree: AnalyticsNode[]; scoped: bo
               <button className="an-name mono" onClick={() => (branch && !needle ? toggle(r.key) : drillRow(r))}>
                 {r.depth === 0 ? r.node.name : `/${r.node.name}`}
               </button>
+              {r.node.state && <span className={`an-link-state ${r.node.state}`}>{stateLabel[r.node.state]}</span>}
               <span className="an-tree-actions">
                 {branch && (
                   <button
@@ -671,14 +581,21 @@ function SiteTree({ tree, scoped, onDrill }: { tree: AnalyticsNode[]; scoped: bo
                     }}
                     title="Expand everything below"
                   >
-                    expand all
+                    Expand all
                   </button>
                 )}
-                <button className="link-btn small" onClick={() => drillRow(r)} title="Drill into this host or path">
-                  drill ↓
+                <button className="link-btn small" onClick={() => drillRow(r)} title={r.node.count > 0 ? 'Drill into this host or path' : 'Find the captured pages that mention this path'}>
+                  {r.node.count > 0 ? 'Drill in ↓' : 'Mentioned in ↓'}
                 </button>
               </span>
-              <span className="an-count">{r.node.count.toLocaleString()}</span>
+              {!!r.node.dead && branch && (
+                <span className="an-count an-dead" title="Broken links at or below this path">
+                  {r.node.dead.toLocaleString()} broken
+                </span>
+              )}
+              <span className="an-count" title="Captured exchanges">
+                {r.node.count.toLocaleString()}
+              </span>
             </div>
           )
         })}
@@ -693,8 +610,174 @@ function SiteTree({ tree, scoped, onDrill }: { tree: AnalyticsNode[]; scoped: bo
   )
 }
 
+function exportBroken(broken: BrokenLink[]) {
+  const lines = ['url,problem,status,error,found_as,unsure,mentions,mentioned_in']
+  for (const l of broken) {
+    lines.push([l.url, l.state, l.status, l.error, l.kind, l.unsure, l.count, l.sources.map((s) => s.url).join(' ')].map(csvCell).join(','))
+  }
+  download('broken-links.csv', 'text/csv', lines.join('\n') + '\n')
+}
+
+function LinksCard({
+  links,
+  hosts,
+  check,
+  pending,
+  onCheck,
+  onOpenExchange,
+}: {
+  links: Analytics['links']
+  hosts: Analytics['linkHosts']
+  check: LinkCheck
+  pending: number
+  onCheck: (action: 'check' | 'stop', recheck?: boolean) => void
+  onOpenExchange: (id: number) => void
+}) {
+  const [confirm, setConfirm] = useState<'new' | 'all' | null>(null)
+  const [open, setOpen] = useState<string | null>(null)
+  const all = hosts.reduce((n, h) => n + h.all, 0)
+  const fresh = hosts.reduce((n, h) => n + h.new, 0)
+  const checkedBefore = all > fresh
+  const count = (h: Analytics['linkHosts'][number]) => (confirm === 'all' ? h.all : h.new)
+  return (
+    <section className="an-card an-wide">
+      <header className="an-card-head">
+        <h3>Links</h3>
+        <span className="muted small">
+          {links.broken.length.toLocaleString()} broken · {links.unvisited.toLocaleString()} not visited
+          {links.exists > 0 && ` · ${links.exists.toLocaleString()} checked and fine`}
+        </span>
+        <span className="spacer" />
+        {check.running ? (
+          <>
+            <progress max={check.total || 1} value={check.done} aria-label="Link check progress" />
+            <span className="small" role="status">
+              {check.done.toLocaleString()} of {check.total.toLocaleString()}
+            </span>
+            <button className="btn small" onClick={() => onCheck('stop')}>
+              Stop
+            </button>
+          </>
+        ) : (
+          <>
+            {checkedBefore && (
+              <button className="btn small" onClick={() => setConfirm('all')} disabled={pending > 0} title="Request every link again, for example after fixing some">
+                Check all again
+              </button>
+            )}
+            <button className="btn small primary" onClick={() => setConfirm('new')} disabled={pending > 0 || fresh === 0}>
+              Check links…
+            </button>
+          </>
+        )}
+        {links.broken.length > 0 && (
+          <button className="btn small" onClick={() => exportBroken(links.broken)}>
+            Export CSV
+          </button>
+        )}
+      </header>
+      <p className="an-note">
+        URLs that captured pages, scripts, stylesheets and JSON refer to.
+        {links.external > 0 && ` Links to other hosts (${links.external.toLocaleString()}) are not listed or checked; add a host to the scope to include it.`}
+        {check.skipped > 0 && ` ${check.skipped.toLocaleString()} skipped because they may change data (such as /logout or /delete).`}
+        {check.unclear > 0 && ` ${check.unclear.toLocaleString()} got a server error or rate limit, so they stay unchecked.`}
+      </p>
+      {check.error && <div className="notice err">{check.error}</div>}
+      {links.broken.length === 0 ? (
+        <p className="an-note">No broken links known{links.unvisited > 0 ? ' yet. Check the links that were not visited to find more.' : '.'}</p>
+      ) : (
+        <div className="an-scroll">
+          <table className="an-table">
+            <thead>
+              <tr>
+                <th>URL</th>
+                <th style={{ width: 170 }}>Problem</th>
+                <th style={{ width: 130 }}>Found as</th>
+                <th className="an-num" style={{ width: 80 }}>
+                  Mentions
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {links.broken.map((l) => [
+                <tr key={l.url} className={`an-click${open === l.url ? ' on' : ''}`} onClick={() => setOpen(open === l.url ? null : l.url)}>
+                  <td>
+                    <button
+                      className="link-btn mono an-broken-url"
+                      aria-expanded={open === l.url}
+                      title={l.url}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setOpen(open === l.url ? null : l.url)
+                      }}
+                    >
+                      {l.url}
+                    </button>
+                  </td>
+                  <td title={l.error}>{l.state === 'unreachable' ? 'no answer' : l.status === 200 ? 'got a web page, not the file' : l.status}</td>
+                  <td>
+                    {l.kind}
+                    {l.unsure && (
+                      <span className="muted" title="Found in a form or as text in a script or JSON. It may only accept another method, or not be a link.">
+                        {' '}
+                        · unsure
+                      </span>
+                    )}
+                  </td>
+                  <td className="an-num">{l.count.toLocaleString()}</td>
+                </tr>,
+                open === l.url && (
+                  <tr key={l.url + ' sources'} className="an-values-row">
+                    <td colSpan={4}>
+                      {l.error && <p className="small">{l.error}</p>}
+                      <ul className="an-sources">
+                        {l.sources.map((src) => (
+                          <li key={src.id}>
+                            <button className="btn small mono" onClick={() => onOpenExchange(src.id)} title="Show this exchange in Traffic">
+                              #{src.id}
+                            </button>{' '}
+                            <span className="mono small">{src.url}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </td>
+                  </tr>
+                ),
+              ])}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {confirm && (
+        <ConfirmDialog
+          title="Check links?"
+          confirmLabel="Check links"
+          onCancel={() => setConfirm(null)}
+          onConfirm={() => {
+            onCheck('check', confirm === 'all')
+            setConfirm(null)
+          }}
+        >
+          <p>
+            This requests {(confirm === 'all' ? all : fresh).toLocaleString()} URLs, at most 10 per second and 5,000 per run. Your captured cookies and
+            logins are not sent, so pages behind a login count as existing.
+          </p>
+          <p>Hosts:</p>
+          <ul className="mono small an-check-hosts">
+            {hosts.filter((h) => count(h) > 0).map((h) => (
+              <li key={h.name}>
+                {h.name} ({count(h).toLocaleString()})
+              </li>
+            ))}
+          </ul>
+        </ConfirmDialog>
+      )}
+    </section>
+  )
+}
+
 /** Display order; categories not listed sort after these, alphabetically. */
-const TECH_ORDER = ['Auth warning', 'Debug', 'Web server', 'OS', 'Language', 'Framework', 'CMS', 'Auth', 'Identity provider', 'App server', 'CDN', 'WAF', 'Hosting', 'Load balancer', 'Proxy', 'Cache', 'JS library']
+const TECH_ORDER = ['Auth warning', 'Debug', 'Web server', 'OS', 'Language', 'Framework', 'CMS', 'CMS plugin', 'API', 'Auth', 'Identity provider', 'App server', 'Database', 'DevOps', 'CDN', 'WAF', 'Bot protection', 'Hosting', 'Load balancer', 'Proxy', 'Cache', 'JS library', 'Backend service', 'AI service', 'Payments', 'Monitoring']
 /** Categories that point at a likely security issue. */
 const WARN = new Set(['Auth warning', 'Debug'])
 const techRank = (c: string) => {
@@ -705,7 +788,7 @@ const byCategory = (a: AnalyticsTech, b: AnalyticsTech) =>
   techRank(a.category) - techRank(b.category) || a.category.localeCompare(b.category) || a.name.localeCompare(b.name)
 const techLabel = (t: AnalyticsTech) => (t.versions.length ? `${t.name} ${t.versions.join(', ')}` : t.name)
 
-function TechCard({ hosts, skipped, onDrill }: { hosts: AnalyticsHostTech[]; skipped: number; onDrill: Drill }) {
+function TechCard({ hosts, onDrill }: { hosts: AnalyticsHostTech[]; onDrill: Drill }) {
   const [q, setQ] = useState('')
   const [open, setOpen] = useState<ReadonlySet<string>>(() => new Set())
   const needle = q.toLowerCase()
@@ -727,12 +810,11 @@ function TechCard({ hosts, skipped, onDrill }: { hosts: AnalyticsHostTech[]; ski
           {shown.length} host{shown.length === 1 ? '' : 's'}
         </span>
         <span className="spacer" />
-        <input className="an-search" placeholder="Filter hosts or tech" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Filter technologies" />
-        <CopyButton what="host, category and technology lines" lines={() => shown.flatMap((h) => [...h.tech].sort(byCategory).map((t) => `${h.host}\t${t.category}\t${techLabel(t)}`))} />
+        <input type="search" className="an-search" placeholder="Filter hosts or tech" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Filter technologies" />
+        <CopyButton title="Copy host, category and technology lines to the clipboard, one per line" text={() => shown.flatMap((h) => [...h.tech].sort(byCategory).map((t) => `${h.host}\t${t.category}\t${techLabel(t)}`)).join('\n')} />
       </header>
       <p className="an-note">
-        Passively fingerprinted from request and response headers, cookies, tokens and bodies, newest first and spread evenly across hosts, auth-related requests first. Secrets in evidence are masked. Dashed entries are inferred, not seen directly.
-        {skipped > 0 && ` ${skipped.toLocaleString()} responses skipped, raise "Items to scan" to include them.`}
+        Passively fingerprinted from request and response headers, cookies, tokens and bodies. Secrets in evidence are masked. Dashed entries are inferred, not seen directly.
       </p>
       {shown.length === 0 ? (
         <p className="an-note">Nothing identified{needle ? ' matching the filter' : ''}.</p>

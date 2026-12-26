@@ -4,6 +4,7 @@ package config
 import (
 	"flag"
 	"fmt"
+	"net"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -27,6 +28,8 @@ type Config struct {
 	ModuleTimeout     time.Duration
 	WSStripExtensions bool
 	QueueSize         int
+	NewCapture        bool // start a new capture file instead of continuing the last one
+	Scratchpad        bool // allow scripts that run on this machine
 
 	// IgnoreMime / IgnoreMode override the persisted capture rules when
 	// IgnoreSet is true (i.e. either flag was given on the command line).
@@ -58,6 +61,8 @@ func Parse(args []string) (*Config, error) {
 	fs.DurationVar(&c.ModuleTimeout, "module-timeout", 100*time.Millisecond, "per-hook module deadline")
 	fs.BoolVar(&c.WSStripExtensions, "ws-strip-extensions", true, "strip WebSocket compression negotiation so frames are readable")
 	fs.IntVar(&c.QueueSize, "queue", 4096, "recorder queue capacity")
+	fs.BoolVar(&c.NewCapture, "new", false, "start a new capture file instead of continuing the last one")
+	fs.BoolVar(&c.Scratchpad, "scratchpad", true, "allow scratchpad scripts, which run programs on this machine (never when -ui is reachable from other machines)")
 	fs.StringVar(&ignoreMime, "ignore-mime", "", "comma-separated MIME patterns to ignore, e.g. image/*,font/* (overrides saved settings)")
 	fs.StringVar(&scopeInc, "scope-include", "", "comma-separated URL prefixes to record, e.g. https://api.example.com/v1,*.example.org (overrides saved scope)")
 	fs.StringVar(&scopeExc, "scope-exclude", "", "comma-separated URL prefixes never to record (overrides saved scope)")
@@ -93,6 +98,22 @@ func Parse(args []string) (*Config, error) {
 		c.QueueSize = 16
 	}
 	return c, nil
+}
+
+// LocalUI reports whether only this machine can reach the UI, which has no authentication.
+func (c *Config) LocalUI() bool {
+	host, _, _ := net.SplitHostPort(c.UIListen)
+	ip := net.ParseIP(host)
+	return host == "localhost" || ip != nil && ip.IsLoopback()
+}
+
+// ProxyURL is where programs on this machine reach the proxy.
+func (c *Config) ProxyURL() string {
+	host, port, _ := net.SplitHostPort(c.Listen)
+	if ip := net.ParseIP(host); host == "" || ip != nil && ip.IsUnspecified() {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port)
 }
 
 func splitList(s string) []string {

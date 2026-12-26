@@ -159,7 +159,11 @@ function set(next: RepeaterState, save = true) {
   if (save) persist()
 }
 
+/** Tabs opened for the assistant that the user hasn't changed: only these may be replaced. */
+const untouchedAITabs = new Set<string>()
+
 function updateTab(id: string, fn: (t: Tab) => Tab, save = true) {
+  if (save) untouchedAITabs.delete(id) // everything the user edits is saved, progress of runs is not
   set({ ...state, tabs: state.tabs.map((t) => (t.id === id ? fn(t) : t)) }, save)
 }
 
@@ -263,6 +267,30 @@ export const repeaterStore = {
     set({ tabs: [...state.tabs, tab], activeId: tab.id })
   },
 
+  /** Runs a script launched by the assistant in a tab of its own, so the user can watch and stop it. */
+  runForAI(name: string, doc: ScriptDoc, script: string, onEnd: (run?: RunState) => void): string {
+    const tab: Tab = {
+      ...tabDefaults(),
+      id: newId(),
+      name: `AI: ${name}`,
+      mode: 'script',
+      script: doc.script ?? '',
+      data: { ...defaultData, ...doc.data },
+      options: { ...defaultOptions, ...doc.options },
+      assertions: doc.assertions ?? [],
+    }
+    // The last run of the same name makes room, unless it still runs or the user edited it.
+    const tabs = state.tabs.filter((t) => t.name !== tab.name || runs.has(t.id) || !untouchedAITabs.has(t.id))
+    untouchedAITabs.add(tab.id)
+    set({ tabs: [...tabs, tab], activeId: tabs.some((t) => t.id === state.activeId) ? state.activeId : tab.id })
+    try {
+      runs.set(tab.id, new Run(tab.id, tab, buildItems(tab.data), script, onEnd))
+    } catch (e) {
+      onEnd(failedRun((e as Error).message))
+    }
+    return tab.id
+  },
+
   /** Copy a tab's editable state into a new, unsaved tab right after it (results and history are not copied). */
   duplicate(id: string) {
     const idx = state.tabs.findIndex((t) => t.id === id)
@@ -281,6 +309,12 @@ export const repeaterStore = {
     const tabs = state.tabs.filter((t) => t.id !== id)
     const activeId = state.activeId === id ? (tabs[Math.min(idx, tabs.length - 1)]?.id ?? null) : state.activeId
     set({ tabs, activeId })
+  },
+  /** Puts a closed tab back where it was; a run it had is gone. */
+  reopen(tab: Tab, index: number) {
+    const tabs = [...state.tabs]
+    tabs.splice(index, 0, { ...tab, run: undefined, selectedRow: null, rawSending: false })
+    set({ tabs, activeId: tab.id })
   },
 
   activate(id: string) {
@@ -436,12 +470,15 @@ const runs = new Map<string, Run>()
 /** One execution of a tab's script: owns the worker and the dispatcher. */
 class Run {
   private worker: Worker
-  private dispatcher = new Dispatcher()
+  private dispatcher: Dispatcher
+  private onEnd?: (run?: RunState) => void
   private runId = Math.random().toString(36).slice(2, 10)
   private tabId: string
 
-  constructor(tabId: string, tab: Tab, items: unknown[] | null) {
+  constructor(tabId: string, tab: Tab, items: unknown[] | null, aiScript?: string, onEnd?: (run?: RunState) => void) {
     this.tabId = tabId
+    this.dispatcher = new Dispatcher(aiScript)
+    this.onEnd = onEnd
     const run: RunState = {
       runId: this.runId,
       status: 'running',
@@ -548,5 +585,6 @@ class Run {
       logs: message ? [...r.logs, { time: Date.now(), text: message, level: 'error' }] : r.logs,
       version: r.version + 1,
     }))
+    this.onEnd?.(state.tabs.find((t) => t.id === this.tabId)?.run)
   }
 }

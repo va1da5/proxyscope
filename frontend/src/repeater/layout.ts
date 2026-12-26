@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
 /** Repeater pane layout, shared by all tabs and remembered per browser. */
 export interface RepeaterLayout {
@@ -67,45 +67,3 @@ export function useRepeaterLayout() {
   const update = useCallback((patch: Partial<RepeaterLayout>) => setLayout((l) => ({ ...l, ...patch })), [])
   return [layout, update] as const
 }
-
-/**
- * Pointer-drag helper for split dividers. `onMove` receives the pointer
- * position relative to `container` (as fractions and pixels).
- */
-export function useSplitDrag(
-  container: React.RefObject<HTMLElement | null>,
-  onMove: (p: { x: number; y: number; width: number; height: number }) => void,
-) {
-  const move = useRef(onMove)
-  useEffect(() => {
-    move.current = onMove
-  }, [onMove])
-
-  return useCallback(
-    (e: React.PointerEvent<HTMLElement>) => {
-      const el = container.current
-      if (!el || e.button !== 0) return
-      e.preventDefault()
-      const handle = e.currentTarget
-      handle.setPointerCapture(e.pointerId)
-      document.body.classList.add('resizing')
-      const onPointerMove = (ev: PointerEvent) => {
-        const r = el.getBoundingClientRect()
-        move.current({ x: ev.clientX - r.left, y: ev.clientY - r.top, width: r.width, height: r.height })
-      }
-      const end = (ev: PointerEvent) => {
-        handle.releasePointerCapture(ev.pointerId)
-        handle.removeEventListener('pointermove', onPointerMove)
-        handle.removeEventListener('pointerup', end)
-        handle.removeEventListener('pointercancel', end)
-        document.body.classList.remove('resizing')
-      }
-      handle.addEventListener('pointermove', onPointerMove)
-      handle.addEventListener('pointerup', end)
-      handle.addEventListener('pointercancel', end)
-    },
-    [container],
-  )
-}
-
-export { clamp }

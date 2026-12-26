@@ -31,6 +31,11 @@ func Handler() http.Handler {
 			r = r.Clone(r.Context())
 			r.URL.Path = "/"
 		}
+		if strings.HasPrefix(p, "assets/worker-") {
+			// Repeater scripts run in this worker. Hiding fetch from them is not enough (globalThis.fetch):
+			// the browser itself must refuse, or a script could use ProxyScope's API and approve its own actions.
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-eval'")
+		}
 		if strings.HasPrefix(p, "assets/") {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		} else {

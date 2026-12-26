@@ -97,6 +97,7 @@ interface SendInput {
   followRedirects?: boolean
   record?: boolean
   tags?: string[]
+  from?: number
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -127,8 +128,8 @@ function hasHeader(hs: { name: string }[], name: string): boolean {
 
 function normalizeRequest(raw: string | SendInput, opts: RunOptions, runId: string): SendRequest {
   const input: SendInput = typeof raw === 'string' ? { url: raw } : (raw ?? {})
-  if (!input.url) throw new Error('send(): url is required')
-  let url = String(input.url)
+  if (!input.url && !input.from) throw new Error('send(): url is required')
+  let url = String(input.url ?? '')
   if (input.query && typeof input.query === 'object') {
     let u: URL
     try {
@@ -155,6 +156,7 @@ function normalizeRequest(raw: string | SendInput, opts: RunOptions, runId: stri
     record: input.record ?? opts.record,
     runId,
     tags: input.tags,
+    from: input.from,
   }
   const setDefault = (name: string, value: string) => {
     if (!hasHeader(headers, name)) headers.push({ name, value })
@@ -189,7 +191,7 @@ function normalizeRequest(raw: string | SendInput, opts: RunOptions, runId: stri
     }
   }
   const hasBody = !!(req.body || req.bodyBase64)
-  req.method = String(input.method ?? (hasBody ? 'POST' : 'GET')).toUpperCase()
+  req.method = String(input.method ?? (input.from ? '' : hasBody ? 'POST' : 'GET')).toUpperCase()
   return req
 }
 
@@ -377,7 +379,8 @@ function pick<T>(arr: T[]): T {
 // ---------- script loading ----------
 
 const HELPERS = ['send', 'expect', 'log', 'sleep', 'range', 'randomInt', 'randomString', 'uuid', 'pick']
-// Shadowed so scripts can't reach the network or the worker's messaging directly.
+// Shadowed so scripts get a clear error. What really keeps them off the network is the
+// Content-Security-Policy that the server sends with this file (internal/webui).
 const BLOCKED = ['fetch', 'XMLHttpRequest', 'importScripts', 'WebSocket', 'EventSource', 'postMessage', 'self', 'close', 'indexedDB', 'caches']
 
 interface ScriptModule {

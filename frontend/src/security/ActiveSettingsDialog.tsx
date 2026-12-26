@@ -48,6 +48,7 @@ export function ActiveSettingsDialog({ onClose, onSaved }: { onClose: () => void
   const [delay, setDelay] = useState('0')
   const [wordlist, setWordlist] = useState('')
   const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
 
   useEffect(() => {
     api.securitySettings().then((s) => {
@@ -74,6 +75,7 @@ export function ActiveSettingsDialog({ onClose, onSaved }: { onClose: () => void
     if (!all) return
     const p: Record<string, Record<string, string>> = {}
     for (const d of profiles) if (d.name.trim()) p[d.name.trim()] = fromLines(d.headers)
+    setSaving(true)
     try {
       await api.setSecuritySettings({
         ...all,
@@ -100,13 +102,14 @@ export function ActiveSettingsDialog({ onClose, onSaved }: { onClose: () => void
       onClose()
     } catch (e) {
       setError((e as Error).message)
+      setSaving(false)
     }
   }
 
   const unsafe = methods.filter((m) => !SAFE.includes(m))
 
   return (
-    <Modal title="Active scan settings" onClose={onClose}>
+    <Modal title="Active scan settings" onClose={onClose} dirty>
       <div className="sec-form">
         <label htmlFor="act-targets">Targets</label>
         <p className="muted small">
@@ -255,15 +258,15 @@ export function ActiveSettingsDialog({ onClose, onSaved }: { onClose: () => void
         )}
         {sources.length > 0 && <p className="muted small">The requests-per-second limit above applies to discovery too. Leave max requests empty for the default of 2000; 0 means no limit.</p>}
 
-        {error && <div className="notice err">{error}</div>}
+        {error && <div className="notice err" role="alert">{error}</div>}
       </div>
       <div className="modal-actions">
         <span className="spacer" />
         <button className="btn" onClick={onClose}>
           Cancel
         </button>
-        <button className="btn primary" onClick={save} disabled={!all}>
-          Save
+        <button className="btn primary" onClick={save} disabled={!all || saving}>
+          {saving ? 'Saving…' : 'Save'}
         </button>
       </div>
     </Modal>

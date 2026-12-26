@@ -23,6 +23,7 @@ import (
 	"proxyscope/internal/proxy"
 	"proxyscope/internal/repeater"
 	"proxyscope/internal/rules"
+	"proxyscope/internal/scratch"
 	"proxyscope/internal/scripts"
 	"proxyscope/internal/security"
 	"proxyscope/internal/store"
@@ -68,11 +69,17 @@ func run() error {
 	}
 	defer mgr.Close()
 	hub := store.NewHub()
+	last := mgr.Last()
 	rec, err := store.NewRecorder(mgr, hub, cfg.QueueSize)
 	if err != nil {
 		return err
 	}
 	defer rec.Close()
+	if last != "" && !cfg.NewCapture {
+		if err := rec.Resume(last); err != nil {
+			slog.Warn("starting a new capture: the last one can't be continued", "capture", last, "err", err)
+		}
+	}
 
 	mods, err := module.NewManager(ctx, cfg.ModulesDir, filepath.Join(cfg.DataDir, "cache", "wazero"), cfg.ModuleTimeout)
 	if err != nil {
@@ -98,6 +105,28 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	pad, err := scratch.New(filepath.Join(cfg.DataDir, "scratchpad"))
+	if err != nil {
+		return fmt.Errorf("scratchpad: %w", err)
+	}
+	defer pad.Close()
+	if !cfg.Scratchpad {
+		pad.Off = "the scratchpad is turned off (-scratchpad=false)"
+	} else if !cfg.LocalUI() {
+		pad.Off = "the scratchpad is off because other machines can reach this UI (-ui " + cfg.UIListen + "), and it has no login: anybody could run programs here"
+	}
+	pad.Changed = func() { hub.Publish(store.Event{Type: "scratchpad", Data: nil}) }
+	caFile, err := filepath.Abs(filepath.Join(cfg.DataDir, "ca", "ca.pem"))
+	if err != nil {
+		return err
+	}
+	pad.Env = func() []string {
+		return []string{"PROXYSCOPE_API=http://" + cfg.UIListen, "PROXYSCOPE_PROXY=" + cfg.ProxyURL(), "PROXYSCOPE_CA=" + caFile}
+	}
+	padEvents, unsubscribe := hub.Subscribe()
+	defer unsubscribe()
+	go pad.Watch(padEvents, func() string { return mgr.Live().ID })
+
 	sender := repeater.New(rec, cfg.MaxBody, cfg.UpstreamInsecure)
 	defer sender.Close()
 
@@ -119,11 +148,11 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("ui listen: %w", err)
 	}
-	if host, _, _ := net.SplitHostPort(cfg.UIListen); host != "127.0.0.1" && host != "localhost" && host != "::1" {
+	if !cfg.LocalUI() {
 		slog.Warn("the UI/API has no authentication and is reachable from other machines", "addr", cfg.UIListen)
 	}
 
-	apiSrv := &api.Server{Cfg: cfg, CA: authority, Mgr: mgr, Rec: rec, Hub: hub, Modules: mods, Rules: captureRules, Repeater: sender, Intercept: interceptor, Scripts: scriptStore, Security: &security.Scanner{
+	apiSrv := &api.Server{Cfg: cfg, CA: authority, Mgr: mgr, Rec: rec, Hub: hub, Modules: mods, Rules: captureRules, Repeater: sender, Intercept: interceptor, Scripts: scriptStore, Scratch: pad, Security: &security.Scanner{
 		Vuln: vulndb.New(filepath.Join(cfg.DataDir, "vulndb")),
 		Send: sender.Send,
 		Settings: func() security.Settings {
@@ -132,6 +161,11 @@ func run() error {
 		},
 	}, Version: version, UI: webui.Handler()}
 	uiServer := &http.Server{Handler: apiSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+
+	ixCtx, stopIndex := context.WithCancel(context.Background())
+	indexed := make(chan struct{})
+	go func() { defer close(indexed); apiSrv.IndexLive(ixCtx) }()
+	defer func() { stopIndex(); <-indexed }() // saves the analytics index before the captures close
 
 	errc := make(chan error, 2)
 	go func() { errc <- px.Serve(pln) }()

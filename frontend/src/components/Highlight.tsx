@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { CLEAR_KEY, HIGHLIGHTS, highlightLabel, parseHighlightFilter } from '../highlight'
 import type { HighlightColor } from '../highlight'
 import { Modal } from './Panels'
+import { useDismiss } from './useDismiss'
 
 /** A row of color buttons plus "clear". `current` marks the active color. */
 export function Swatches({
@@ -45,20 +46,7 @@ export function HighlightFilter({ value, onChange }: { value: string; onChange: 
   const ref = useRef<HTMLDivElement>(null)
   const { any, colors } = parseHighlightFilter(value)
 
-  useEffect(() => {
-    if (!open) return
-    const close = (e: Event) => {
-      if (e instanceof KeyboardEvent && e.key !== 'Escape') return
-      if (e.type === 'mousedown' && ref.current?.contains(e.target as Node)) return
-      setOpen(false)
-    }
-    window.addEventListener('mousedown', close)
-    window.addEventListener('keydown', close)
-    return () => {
-      window.removeEventListener('mousedown', close)
-      window.removeEventListener('keydown', close)
-    }
-  }, [open])
+  useDismiss(ref, open, () => setOpen(false))
 
   const toggleColor = (id: string) => {
     const next = colors.includes(id) ? colors.filter((c) => c !== id) : [...colors, id]
@@ -84,7 +72,6 @@ export function HighlightFilter({ value, onChange }: { value: string; onChange: 
       <button
         type="button"
         className={`btn small${value ? ' active-scope' : ''}`}
-        aria-haspopup="true"
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
         title="Show only highlighted entries"
@@ -92,7 +79,7 @@ export function HighlightFilter({ value, onChange }: { value: string; onChange: 
         <span className="hl-filter-label">Highlights: {label}</span> ▾
       </button>
       {open && (
-        <div className="ctx-menu hl-filter-menu" role="menu">
+        <div className="ctx-menu hl-filter-menu" role="group" aria-label="Highlight filter">
           <label className="check">
             <input type="radio" name="hl-mode" checked={!value} onChange={() => onChange('')} />
             All entries
@@ -130,7 +117,7 @@ export function NoteDialog({
 }) {
   const [note, setNote] = useState(initial)
   return (
-    <Modal title={count === 1 ? 'Highlight note' : `Note for ${count} highlighted entries`} onClose={onClose}>
+    <Modal title={count === 1 ? 'Highlight note' : `Note for ${count} highlighted entries`} onClose={onClose} dirty={note !== initial} small>
       <form
         onSubmit={(e) => {
           e.preventDefault()

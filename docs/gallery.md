@@ -77,6 +77,6 @@ with its values. **Technologies** passively fingerprints servers, frameworks, li
 identity providers from headers, cookies, tokens and bodies, masking any secrets in the
 evidence. Click a domain, path, parameter or value to drill down. Breadcrumbs take you back,
 and **Show in Traffic** opens the current view as a filtered list. The report respects the
-Traffic filters, and **Items to scan** sets how many bodies are read for the slower cards.
+Traffic filters.
 
 ![Analytics](./imgs/analytics.png)

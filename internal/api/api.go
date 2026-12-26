@@ -2,19 +2,23 @@
 package api
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
+	"proxyscope/internal/ai"
 	"proxyscope/internal/analytics"
+	"proxyscope/internal/artifacts"
 	"proxyscope/internal/ca"
 	"proxyscope/internal/capture"
 	"proxyscope/internal/config"
@@ -23,6 +27,7 @@ import (
 	"proxyscope/internal/module"
 	"proxyscope/internal/repeater"
 	"proxyscope/internal/rules"
+	"proxyscope/internal/scratch"
 	"proxyscope/internal/scripts"
 	"proxyscope/internal/security"
 	"proxyscope/internal/store"
@@ -46,11 +51,26 @@ type Server struct {
 	Repeater  *repeater.Sender
 	Intercept *intercept.Manager
 	Scripts   *scripts.Store
+	Scratch   *scratch.Manager
 	Security  *security.Scanner
 	Version   string
 	UI        http.Handler
 
-	reports reportCache
+	indexes analytics.Indexes
+	links   linkChecks
+	finds   artifacts.Sets
+	aiOnce  sync.Once
+	aiChat  *ai.Chat
+
+	auditOnce sync.Once
+
+	scriptMu   sync.Mutex
+	scriptRuns map[string]*scriptRun // launched by the assistant and not finished
+	scriptOut  map[int][]string      // output by run number
+	scriptSeq  int
+	scriptWait time.Duration
+
+	audit *ai.Audit
 }
 
 // Handler returns the HTTP handler for the API and UI.
@@ -60,6 +80,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sessions", s.sessions)
 	mux.HandleFunc("POST /api/sessions/live/rotate", s.rotate)
 	mux.HandleFunc("DELETE /api/sessions/{sid}", s.deleteSession)
+	mux.HandleFunc("POST /api/sessions/{sid}/resume", s.resumeSession)
+	mux.HandleFunc("PUT /api/sessions/{sid}/name", s.renameSession)
+	mux.HandleFunc("POST /api/sessions/{sid}/links/{action}", s.checkLinks)
 	mux.HandleFunc("GET /api/sessions/{sid}/exchanges", s.exchanges)
 	mux.HandleFunc("GET /api/sessions/{sid}/exchanges/{id}", s.exchange)
 	mux.HandleFunc("GET /api/sessions/{sid}/exchanges/{id}/body/{part}", s.body)
@@ -90,13 +113,43 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/scripts/{name}", s.getScript)
 	mux.HandleFunc("PUT /api/scripts/{name}", s.putScript)
 	mux.HandleFunc("DELETE /api/scripts/{name}", s.deleteScript)
+	mux.HandleFunc("GET /api/scratchpad", s.scratchpad)
+	mux.HandleFunc("GET /api/scratchpad/manual", s.scratchManual)
+	mux.HandleFunc("GET /api/scratchpad/scripts/{name}", s.getScratch)
+	mux.HandleFunc("PUT /api/scratchpad/scripts/{name}", s.putScratch)
+	mux.HandleFunc("DELETE /api/scratchpad/scripts/{name}", s.deleteScratch)
+	mux.HandleFunc("POST /api/scratchpad/scripts/{name}/run", s.runScratch)
+	mux.HandleFunc("GET /api/scratchpad/scripts/{name}/files/{path...}", s.scratchFile)
+	mux.HandleFunc("PUT /api/scratchpad/scripts/{name}/files/{path...}", s.putScratchFile)
+	mux.HandleFunc("DELETE /api/scratchpad/scripts/{name}/files/{path...}", s.deleteScratchFile)
+	mux.HandleFunc("POST /api/scratchpad/scripts/{name}/folder", s.scratchFolder)
+	mux.HandleFunc("POST /api/scratchpad/scripts/{name}/move", s.scratchMove)
+	mux.HandleFunc("GET /api/scratchpad/runs/{id}", s.scratchRun)
+	mux.HandleFunc("POST /api/scratchpad/runs/{id}/stop", s.stopScratch)
 	mux.HandleFunc("GET /api/settings/scope", s.getScope)
 	mux.HandleFunc("PUT /api/settings/scope", s.putScope)
 	mux.HandleFunc("POST /api/settings/scope/test", s.testScope)
+	mux.HandleFunc("GET /api/ai", s.aiState)
+	mux.HandleFunc("PUT /api/ai/settings", s.putAISettings)
+	mux.HandleFunc("GET /api/ai/models", s.aiModels)
+	mux.HandleFunc("GET /api/ai/chats", s.aiChats)
+	mux.HandleFunc("GET /api/ai/agents/{id}", s.aiAgent)
+	mux.HandleFunc("POST /api/ai/scripts/{id}/run", s.aiScriptRun)
+	mux.HandleFunc("POST /api/ai/scripts/{id}/result", s.aiScriptResult)
+	mux.HandleFunc("GET /api/sessions/{sid}/artifacts", s.listArtifacts)
+	mux.HandleFunc("POST /api/sessions/{sid}/artifacts", s.setArtifact)
+	mux.HandleFunc("GET /api/settings/artifacts", s.getPatterns)
+	mux.HandleFunc("POST /api/settings/artifacts", s.setPattern)
+	mux.HandleFunc("GET /api/sessions/{sid}/notes", s.notes)
+	mux.HandleFunc("POST /api/sessions/{sid}/notes", s.setNote)
+	mux.HandleFunc("GET /api/ai/audit", s.aiAudit)
+	mux.HandleFunc("GET /api/ai/audit/{id}", s.aiAuditRecord)
+	mux.HandleFunc("GET /api/ai/audit/file", s.aiAuditFile)
+	mux.HandleFunc("POST /api/ai/{action}", s.aiAction)
 	if s.UI != nil {
 		mux.Handle("/", s.UI)
 	}
-	return securityHeaders(mux)
+	return s.securityHeaders(mux)
 }
 
 // securityHeaders protects the local API from web pages open in the
@@ -105,9 +158,16 @@ func (s *Server) Handler() http.Handler {
 // sent cross-origin without a CORS preflight, which this server never
 // approves, so pages on other origins cannot drive the API (for example to
 // use the repeater as an open relay).
-func securityHeaders(next http.Handler) http.Handler {
+//
+// A page can also point its own host name at this machine (DNS rebinding) and then counts as same-origin.
+// Its requests still name that host, so only addresses that can't be rebound are accepted.
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
+			if s.Cfg.LocalUI() && !unboundHost(r.Host) {
+				http.Error(w, "open ProxyScope as http://"+s.Cfg.UIListen, http.StatusForbidden)
+				return
+			}
 			if site := r.Header.Get("Sec-Fetch-Site"); site == "cross-site" {
 				http.Error(w, "cross-site requests are not allowed", http.StatusForbidden)
 				return
@@ -120,6 +180,15 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// unboundHost reports whether a Host header can't come from a page on a rebound host name.
+func unboundHost(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	return host == "localhost" || strings.HasSuffix(host, ".localhost") || net.ParseIP(host) != nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -182,13 +251,47 @@ func (s *Server) rotate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"live": s.Mgr.Live().ID})
 }
 
+// resumeSession continues recording into an older capture file.
+func (s *Server) resumeSession(w http.ResponseWriter, r *http.Request) {
+	if err := s.Rec.Resume(r.PathValue("sid")); err != nil {
+		if errors.Is(err, store.ErrInUse) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"live": s.Mgr.Live().ID})
+}
+
+func (s *Server) renameSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req)
+	if err == nil {
+		err = s.Mgr.Rename(r.PathValue("sid"), req.Name)
+	}
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeErr(w, err)
+	case err != nil:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 	if err := s.Mgr.Delete(r.PathValue("sid")); err != nil {
 		writeErr(w, err)
 		return
 	}
-	s.reports.invalidate(r.PathValue("sid"))
-	s.Security.Forget(r.PathValue("sid"))
+	sid := r.PathValue("sid")
+	s.links.stop(sid)
+	s.indexes.Drop(sid, store.IndexPath(filepath.Join(s.Mgr.Dir(), sid)))
+	s.finds.Drop(sid, store.ArtifactsPath(filepath.Join(s.Mgr.Dir(), sid)))
+	s.Security.Forget(sid)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -237,58 +340,6 @@ func (s *Server) exchanges(w http.ResponseWriter, r *http.Request) {
 	}
 	items := sess.List(f)
 	writeJSON(w, http.StatusOK, map[string]any{"session": sess.ID, "items": items})
-}
-
-func (s *Server) analytics(w http.ResponseWriter, r *http.Request) {
-	sess, ok := s.session(w, r)
-	if !ok {
-		return
-	}
-	q := r.URL.Query()
-	limit := analytics.DefaultScan
-	if v := q.Get("scan"); v == "all" {
-		limit = 0
-	} else if v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": `scan must be a positive number or "all"`})
-			return
-		}
-		limit = n
-	}
-	f, ok := s.parseFilter(w, r)
-	if !ok {
-		return
-	}
-	domain := q.Get("domain")
-	build := func(ctx context.Context) analytics.Report {
-		return analytics.Build(ctx, sess.List(f), domain, limit, sess.Exchange)
-	}
-	if sess == s.Mgr.Live() { // still changing: always fresh
-		writeJSON(w, http.StatusOK, build(r.Context()))
-		return
-	}
-
-	refresh := q.Get("refresh") == "1"
-	q.Del("refresh")
-	q.Set("scan", strconv.Itoa(limit))
-	key := sess.ID + "\x00" + q.Encode()
-	if f.InScope != nil { // the scope's rules decide the result, not just scope=1
-		key += "\x00" + fmt.Sprint(s.Rules.Scope())
-	}
-	if refresh {
-		s.reports.forget(key)
-	}
-	rep, cached, err := s.reports.get(r.Context(), sess.ID, key, build)
-	switch {
-	case r.Context().Err() != nil:
-		return // client went away; the build keeps running for next time
-	case err != nil:
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
-		return
-	}
-	rep.Cached = cached
-	writeJSON(w, http.StatusOK, rep)
 }
 
 func (s *Server) loadExchange(w http.ResponseWriter, r *http.Request) (*store.Session, *capture.Exchange, bool) {
@@ -498,9 +549,6 @@ func (s *Server) putMarks(w http.ResponseWriter, r *http.Request) {
 	}
 	if changed == nil {
 		changed = []capture.Summary{}
-	}
-	if len(changed) > 0 {
-		s.reports.invalidate(sess.ID) // highlight filters may now match differently
 	}
 	if len(changed) > 0 {
 		s.Hub.Publish(store.Event{Type: "exchanges", Data: store.ExchangesEvent{Session: sess.ID, Items: changed}})
@@ -717,7 +765,10 @@ func (s *Server) testScope(w http.ResponseWriter, r *http.Request) {
 // order. Batching lets the GUI exceed the browser's per-host connection limit.
 func (s *Server) repeatSend(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Requests []repeater.Request `json:"requests"`
+		Requests []struct {
+			repeater.Request
+			From uint64 `json:"from"` // only for scripts of the assistant
+		} `json:"requests"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
@@ -725,6 +776,12 @@ func (s *Server) repeatSend(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.Requests) == 0 || len(req.Requests) > repeater.MaxBatch() {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("requests must contain 1..%d items", repeater.MaxBatch())})
+		return
+	}
+	id := r.URL.Query().Get("script")
+	run := s.script(id)
+	if id != "" && run == nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "this script run has ended"})
 		return
 	}
 	fl, _ := w.(http.Flusher)
@@ -739,9 +796,16 @@ func (s *Server) repeatSend(w http.ResponseWriter, r *http.Request) {
 	}
 	results := make(chan line, len(req.Requests))
 	for i, rq := range req.Requests {
-		go func(i int, rq repeater.Request) {
-			results <- line{i, s.Repeater.Send(r.Context(), rq)}
-		}(i, rq)
+		go func() {
+			switch {
+			case run != nil:
+				results <- line{i, run.send(s, rq.Request, rq.From)}
+			case rq.From != 0:
+				results <- line{i, repeater.Result{Headers: []capture.Header{}, Error: "send({from}) works only in scripts launched by the assistant"}}
+			default:
+				results <- line{i, s.Repeater.Send(r.Context(), rq.Request)}
+			}
+		}()
 	}
 	enc := json.NewEncoder(w)
 	for range req.Requests {

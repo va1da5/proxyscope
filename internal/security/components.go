@@ -40,8 +40,8 @@ const (
 
 var distroSuffix = regexp.MustCompile(`(?i)ubuntu|deb\d|\+deb|\.el\d|\.fc\d|amzn|suse|alpine`)
 
-var distroOS = map[string]bool{"Ubuntu": true, "Debian": true, "Red Hat": true, "RHEL": true, "CentOS": true,
-	"Fedora": true, "SUSE": true, "Amazon Linux": true, "Alpine": true, "Rocky Linux": true, "AlmaLinux": true}
+var distroOS = map[string]bool{"Ubuntu": true, "Debian": true, "Red Hat Enterprise Linux": true, "CentOS": true,
+	"Fedora": true, "SUSE": true, "Amazon Linux": true, "Alpine Linux": true, "Rocky Linux": true, "AlmaLinux": true}
 
 // detectComponents lists the versioned software one exchange reveals.
 func detectComponents(ex *capture.Exchange, rj *vulndb.Retire) []Component {

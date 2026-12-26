@@ -88,3 +88,18 @@ export function base64ToBytes(b64: string): Uint8Array {
 export function textToBytes(s: string): Uint8Array {
   return new TextEncoder().encode(s)
 }
+
+/** Saves text as a file. */
+export function download(name: string, type: string, content: string) {
+  const url = URL.createObjectURL(new Blob([content], { type }))
+  const a = document.createElement('a')
+  a.href = url
+  a.download = name
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+export function csvCell(v: unknown): string {
+  const s = v === undefined || v === null ? '' : String(v)
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+}

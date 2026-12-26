@@ -32,6 +32,8 @@ interface Props {
   sort: Sort | null
   onSort: (key: SortKey) => void
   onRowContextMenu?: (s: Summary, x: number, y: number) => void
+  /** Shown when there are no items. */
+  empty: React.ReactNode
 }
 
 const columns: { key: SortKey; label: string; cls: string }[] = [
@@ -58,6 +60,7 @@ export function ExchangeList({
   sort,
   onSort,
   onRowContextMenu,
+  empty,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null)
   const [scrollTop, setScrollTop] = useState(0)
@@ -226,9 +229,9 @@ export function ExchangeList({
           )
         })}
       </div>
-      <div className="list-body" ref={ref} onScroll={onScroll} tabIndex={0} onKeyDown={onKeyDown} role="grid">
+      <div className="list-body" ref={ref} onScroll={onScroll} tabIndex={0} onKeyDown={onKeyDown} role="grid" aria-label="Captured exchanges" aria-multiselectable="true">
         {items.length === 0 ? (
-          <div className="empty">No exchanges yet. Send traffic through the proxy to see it here.</div>
+          <div className="empty">{empty}</div>
         ) : (
           <div style={{ height: items.length * ROW_HEIGHT, position: 'relative' }}>{rows}</div>
         )}

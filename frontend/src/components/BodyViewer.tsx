@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import type { BodyView } from '../api'
+import { CopyButton } from './CopyButton'
 import { base64ToBytes, formatBytes, hexDump, textToBytes } from '../format'
 
 type Mode = 'pretty' | 'raw' | 'hex' | 'preview'
@@ -76,7 +77,6 @@ export function BodyViewer({ body, downloadURL }: Props) {
   const isImage = /^image\//i.test(body.contentType) && !!body.base64
   const canPretty = body.isText && !!body.text && body.text.length < PRETTY_LIMIT && (isJSON(body.contentType, body.text) || isXML(body.contentType))
   const [mode, setMode] = useState<Mode>(isImage ? 'preview' : canPretty ? 'pretty' : body.isText ? 'raw' : 'hex')
-  const [copied, setCopied] = useState(false)
 
   const pretty = useMemo(() => {
     if (!canPretty || !body.text) return null
@@ -116,19 +116,12 @@ export function BodyViewer({ body, downloadURL }: Props) {
   if (isImage) modes.push('preview')
   const activeMode = modes.includes(mode) ? mode : modes[0]
 
-  const copy = async () => {
-    const text = activeMode === 'pretty' && pretty ? pretty.text : (body.text ?? '')
-    await navigator.clipboard.writeText(text)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1200)
-  }
-
   return (
     <div className="body">
       <div className="body-bar">
-        <div className="seg">
+        <div className="seg caps" role="group" aria-label="Body view">
           {modes.map((m) => (
-            <button key={m} className={m === activeMode ? 'on' : ''} onClick={() => setMode(m)}>
+            <button key={m} className={m === activeMode ? 'on' : ''} aria-pressed={m === activeMode} onClick={() => setMode(m)}>
               {m}
             </button>
           ))}
@@ -139,9 +132,7 @@ export function BodyViewer({ body, downloadURL }: Props) {
         </span>
         <span className="spacer" />
         {body.isText && (
-          <button className="btn small" onClick={copy}>
-            {copied ? 'Copied' : 'Copy'}
-          </button>
+          <CopyButton text={activeMode === 'pretty' && pretty ? pretty.text : (body.text ?? '')} />
         )}
         {downloadURL && (
           <a className="btn small" href={downloadURL} download>

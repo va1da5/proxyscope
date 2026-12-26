@@ -43,7 +43,7 @@ test:
 bench:
 	go test -run XXX -bench . ./internal/proxy
 
-run: backend
+run: build
 	$(BIN) -data $(DATA)
 
 ## dev-ui: Vite dev server with hot reload (proxies /api to 127.0.0.1:8081)

@@ -11,9 +11,6 @@ import (
 	"proxyscope/internal/capture"
 )
 
-// authPathRe picks requests scanned first for auth (login, token, oauth…).
-var authPathRe = regexp.MustCompile(`(?i)/(?:login|logout|signin|sign-in|signup|auth|oauth2?|token|authorize|sso|saml2?|openid|oidc|session|jwks|\.well-known|cas|connect|identity|account)(?:[/?.]|$)`)
-
 var (
 	jwtRe = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*`)
 	jweRe = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
@@ -90,8 +87,8 @@ var authCookies = []struct {
 var urlSecretRe = regexp.MustCompile(`(?i)^(?:access_token|id_token|api_?key|apikey|token|password|passwd|secret|client_secret|auth)$`)
 
 // auth records authentication/authorization technologies seen in a request/response pair.
-// It returns the identity provider the request went to, if any.
-func (f *fingerprinter) auth(ex *capture.Exchange, rec func(cat, name, ver, evidence string, implies []string)) (idp string) {
+// body is the decoded response body. It returns the identity provider the request went to, if any.
+func auth(ex *capture.Exchange, body string, rec func(cat, name, ver, evidence string, implies []string)) (idp string) {
 	req := ex.Request
 	u, _ := url.Parse(req.URL)
 	if u == nil {
@@ -111,7 +108,7 @@ func (f *fingerprinter) auth(ex *capture.Exchange, rec func(cat, name, ver, evid
 			ev := h.Name + ": " + scheme + " " + mask(cred)
 			switch strings.ToLower(scheme) {
 			case "bearer":
-				if !f.jwt(cred, h.Name+": Bearer", rec) {
+				if !jwt(cred, h.Name+": Bearer", rec) {
 					rec("Auth", "Bearer token (opaque)", "", ev, nil)
 				}
 				rec("Auth", "Bearer auth", "", ev, nil)
@@ -138,18 +135,18 @@ func (f *fingerprinter) auth(ex *capture.Exchange, rec func(cat, name, ver, evid
 				rec("Auth", "OAuth 1.0a", "", ev, nil)
 			case "dpop":
 				rec("Auth", "OAuth 2.0 DPoP", "", ev, nil)
-				f.jwt(cred, h.Name+": DPoP", rec)
+				jwt(cred, h.Name+": DPoP", rec)
 			case "sharedkey", "sharedkeylite":
 				rec("Auth", "Azure Shared Key", "", ev, nil)
 			case "token", "apikey", "api-key", "key":
 				rec("Auth", "API key header", "", ev, nil)
 			default:
-				if !f.jwt(v, h.Name, rec) {
+				if !jwt(v, h.Name, rec) {
 					rec("Auth", "Authorization: "+scheme, "", ev, nil)
 				}
 			}
 		case "x-api-key", "api-key", "apikey", "x-api-token", "x-auth-token", "x-access-token", "ocp-apim-subscription-key":
-			if !f.jwt(v, h.Name, rec) {
+			if !jwt(v, h.Name, rec) {
 				rec("Auth", "API key header", "", h.Name+": "+mask(v), nil)
 			}
 		case "x-csrf-token", "x-xsrf-token", "x-csrftoken", "csrf-token":
@@ -161,7 +158,7 @@ func (f *fingerprinter) auth(ex *capture.Exchange, rec func(cat, name, ver, evid
 		case "cookie":
 			for _, c := range strings.Split(v, ";") {
 				name, val, _ := strings.Cut(strings.TrimSpace(c), "=")
-				f.jwt(val, "Cookie "+name, rec)
+				jwt(val, "Cookie "+name, rec)
 				authCookie(name, "Cookie: "+name, rec)
 			}
 		}
@@ -170,7 +167,7 @@ func (f *fingerprinter) auth(ex *capture.Exchange, rec func(cat, name, ver, evid
 	q := u.Query()
 	for k, vs := range q {
 		for _, v := range vs {
-			f.jwt(v, "query "+k, rec)
+			jwt(v, "query "+k, rec)
 		}
 		if urlSecretRe.MatchString(k) {
 			rec("Auth warning", "Credentials in URL", "", "query parameter "+k+"="+mask(q.Get(k)), nil)
@@ -219,7 +216,7 @@ func (f *fingerprinter) auth(ex *capture.Exchange, rec func(cat, name, ver, evid
 		if form.Has("SAMLResponse") || form.Has("SAMLRequest") {
 			rec("Auth", "SAML 2.0", "", "form posts SAMLResponse/SAMLRequest", nil)
 		}
-		f.jwtIn(body, "request body", rec)
+		jwtIn(body, "request body", rec)
 	}
 
 	if !ex.HasResponse {
@@ -250,7 +247,7 @@ func (f *fingerprinter) auth(ex *capture.Exchange, rec func(cat, name, ver, evid
 			name, rest, _ := strings.Cut(h.Value, "=")
 			name = strings.TrimSpace(name)
 			val, _, _ := strings.Cut(rest, ";")
-			f.jwt(val, "Set-Cookie "+name, rec)
+			jwt(val, "Set-Cookie "+name, rec)
 			authCookie(name, "Set-Cookie: "+name, rec)
 		}
 	}
@@ -258,7 +255,6 @@ func (f *fingerprinter) auth(ex *capture.Exchange, rec func(cat, name, ver, evid
 	if !strings.Contains(ct, "json") && !strings.Contains(ct, "html") && !strings.Contains(ct, "x-www-form-urlencoded") {
 		return idp
 	}
-	body := decoded(&ex.Response.Message, maxHTMLScan)
 	if body == "" {
 		return idp
 	}
@@ -293,7 +289,7 @@ func (f *fingerprinter) auth(ex *capture.Exchange, rec func(cat, name, ver, evid
 			rec("Identity provider", "Sign in with Apple", "", "body: loads appleid.auth.js", nil)
 		}
 	}
-	f.jwtIn(body, "response body", rec)
+	jwtIn(body, "response body", rec)
 	return idp
 }
 
@@ -306,17 +302,17 @@ func authCookie(name, ev string, rec func(cat, name, ver, evidence string, impli
 }
 
 // jwtIn looks for the first JWT or JWE inside a larger text.
-func (f *fingerprinter) jwtIn(s, where string, rec func(cat, name, ver, evidence string, implies []string)) {
-	if m := jweRe.FindString(s); m != "" && f.jwt(m, where, rec) {
+func jwtIn(s, where string, rec func(cat, name, ver, evidence string, implies []string)) {
+	if m := jweRe.FindString(s); m != "" && jwt(m, where, rec) {
 		return
 	}
 	if m := jwtRe.FindString(s); m != "" {
-		f.jwt(m, where, rec)
+		jwt(m, where, rec)
 	}
 }
 
 // jwt records v when it is a JWT (or JWE), with its algorithm and issuer. It reports whether v was one.
-func (f *fingerprinter) jwt(v, where string, rec func(cat, name, ver, evidence string, implies []string)) bool {
+func jwt(v, where string, rec func(cat, name, ver, evidence string, implies []string)) bool {
 	v = strings.TrimSpace(strings.Trim(v, `"`))
 	if dec, err := url.QueryUnescape(v); err == nil {
 		v = dec

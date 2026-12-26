@@ -96,6 +96,8 @@ type Store struct {
 	scope   atomic.Pointer[compiledScope]
 	mu      sync.Mutex      // serializes Set / SetScope / SetSecurity
 	sec     json.RawMessage // security settings, owned by package security; guarded by mu
+	ai      json.RawMessage // assistant settings, owned by package ai; guarded by mu
+	arts    json.RawMessage // artifact patterns, owned by package artifacts; guarded by mu
 	ignored atomic.Uint64
 	outside atomic.Uint64
 }
@@ -137,7 +139,7 @@ func Load(path string, opts LoadOptions) (*Store, error) {
 	}
 	s.cur.Store(compile(n))
 	s.scope.Store(compileScope(sc))
-	s.sec = f.Security
+	s.sec, s.ai, s.arts = f.Security, f.AI, f.Artifacts
 	if (opts.Capture != nil || opts.Scope != nil) && path != "" {
 		if err := s.save(); err != nil {
 			return nil, err
@@ -147,9 +149,11 @@ func Load(path string, opts LoadOptions) (*Store, error) {
 }
 
 type settingsFile struct {
-	Capture  CaptureRules    `json:"capture"`
-	Scope    Scope           `json:"scope"`
-	Security json.RawMessage `json:"security,omitempty"`
+	Capture   CaptureRules    `json:"capture"`
+	Scope     Scope           `json:"scope"`
+	Security  json.RawMessage `json:"security,omitempty"`
+	AI        json.RawMessage `json:"ai,omitempty"`
+	Artifacts json.RawMessage `json:"artifacts,omitempty"`
 }
 
 // Security returns the raw security settings (nil when unset).
@@ -167,6 +171,50 @@ func (s *Store) SetSecurity(raw json.RawMessage) error {
 	s.sec = raw
 	if err := s.save(); err != nil {
 		s.sec = prev
+		return err
+	}
+	return nil
+}
+
+// AI returns the raw assistant settings (nil when unset).
+func (s *Store) AI() json.RawMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ai
+}
+
+// SetAI persists raw assistant settings; the caller has validated them.
+func (s *Store) SetAI(raw json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev := s.ai
+	s.ai = raw
+	if err := s.save(); err != nil {
+		s.ai = prev
+		return err
+	}
+	return nil
+}
+
+// Artifacts returns the raw artifact patterns (nil when unset).
+func (s *Store) Artifacts() json.RawMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.arts
+}
+
+// UpdateArtifacts persists what change makes of the raw artifact patterns.
+func (s *Store) UpdateArtifacts(change func(json.RawMessage) (json.RawMessage, error)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev := s.arts
+	next, err := change(prev)
+	if err != nil {
+		return err
+	}
+	s.arts = next
+	if err := s.save(); err != nil {
+		s.arts = prev
 		return err
 	}
 	return nil
@@ -197,7 +245,7 @@ func (s *Store) save() error {
 	if s.path == "" {
 		return nil
 	}
-	f := settingsFile{Capture: s.cur.Load().rules, Scope: s.scope.Load().scope, Security: s.sec}
+	f := settingsFile{Capture: s.cur.Load().rules, Scope: s.scope.Load().scope, Security: s.sec, AI: s.ai, Artifacts: s.arts}
 	b, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return err

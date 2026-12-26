@@ -81,6 +81,14 @@ func CreateFile(path string) (*Writer, *os.File, error) {
 	return w, f, nil
 }
 
+// appendWriter continues an existing capture file at off, the end of its last record.
+func appendWriter(f *os.File, flags uint16, off int64) (*Writer, error) {
+	if _, err := f.Seek(off, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return &Writer{f: f, bw: bufio.NewWriterSize(f, 256<<10), flags: flags, off: off}, nil
+}
+
 // Append writes one record and returns its offset. The payload is compressed.
 func (w *Writer) Append(typ uint8, summary, payload []byte) (int64, error) {
 	if w.flags&flagZstd != 0 {

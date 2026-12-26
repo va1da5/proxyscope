@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api, SEVERITIES } from '../api'
 import type { ScanAction, SecurityIssue, SecurityReport, SecurityRule, SecuritySettings, Severity } from '../api'
+import type { AIAttachment } from '../ai/AIView'
 import { ConfirmDialog } from '../components/ConfirmDialog'
+import { LoadState } from '../components/LoadState'
 import { ActiveSettingsDialog } from './ActiveSettingsDialog'
 
 interface Props {
   session: string
   /** Shows an exchange of this session in the Traffic tab. */
   onOpenExchange: (id: number) => void
+  /** Attaches a finding to the assistant's chat. */
+  onAskAI: (a: AIAttachment) => void
 }
 
 const POLL_MS = 1000
@@ -45,7 +49,7 @@ function groupIssues(list: SecurityIssue[]): IssueGroup[] {
 const location = (is: SecurityIssue) => is.host + (is.path ? ` ${is.method} ${is.path}` : '')
 const plural = (n: number, one: string, many = one + 's') => `${n.toLocaleString()} ${n === 1 ? one : many}`
 
-export default function SecurityView({ session, onOpenExchange }: Props) {
+export default function SecurityView({ session, onOpenExchange, onAskAI }: Props) {
   const [rep, setRep] = useState<SecurityReport | null>(null)
   const [error, setError] = useState('')
   const [sev, setSev] = useState<Severity | ''>('')
@@ -135,7 +139,7 @@ export default function SecurityView({ session, onOpenExchange }: Props) {
   const suppressed = rep?.issues.filter((i) => i.suppressed).length ?? 0
 
   if (!rep) {
-    return <div className="main muted pad">{error || 'Loading…'}</div>
+    return <LoadState error={error} onRetry={load} />
   }
   const active = rep.mode === 'active'
   const scanning = rep.state === 'running' || rep.state === 'paused' || rep.state === 'matching'
@@ -256,7 +260,7 @@ export default function SecurityView({ session, onOpenExchange }: Props) {
               )
             )}
             <button className={`btn small${rep.activeReady ? '' : ' primary'}`} onClick={() => setSettingsOpen(true)}>
-              {rep.activeReady ? 'Settings' : 'Set up…'}
+              {rep.activeReady ? 'Settings…' : 'Set up…'}
             </button>
           </div>
         </section>
@@ -264,7 +268,7 @@ export default function SecurityView({ session, onOpenExchange }: Props) {
 
       {rep.issues.length > 0 && (
         <div className="sec-filters">
-          <div className="seg" role="group" aria-label="Filter by severity">
+          <div className="seg caps" role="group" aria-label="Filter by severity">
             <button className={sev === '' ? 'on' : ''} onClick={() => setSev('')} aria-pressed={sev === ''}>
               All {allGroups.length}
             </button>
@@ -297,7 +301,7 @@ export default function SecurityView({ session, onOpenExchange }: Props) {
         </div>
       )}
 
-      {error && <div className="notice err">{error}</div>}
+      {error && <div className="notice err" role="alert">{error}</div>}
       {rep.error && <div className="notice warn">{rep.error}</div>}
       {rep.vulnError && (
         <div className="notice warn">
@@ -381,6 +385,7 @@ export default function SecurityView({ session, onOpenExchange }: Props) {
                   open={open === g.key}
                   onToggle={() => setOpen(open === g.key ? null : g.key)}
                   onOpenExchange={onOpenExchange}
+                  onAskAI={onAskAI}
                   onSuppress={changeSuppression}
                 />
               ))}
@@ -398,6 +403,7 @@ function GroupRow({
   open,
   onToggle,
   onOpenExchange,
+  onAskAI,
   onSuppress,
 }: {
   g: IssueGroup
@@ -405,6 +411,7 @@ function GroupRow({
   open: boolean
   onToggle: () => void
   onOpenExchange: (id: number) => void
+  onAskAI: (a: AIAttachment) => void
   /** host: suppress on that host; '': everywhere; null: unsuppress. */
   onSuppress: (is: SecurityIssue, host: string | null) => void
 }) {
@@ -476,6 +483,18 @@ function GroupRow({
                       #{id}
                     </button>
                   ))}
+                  <button
+                    className="btn small"
+                    onClick={() =>
+                      onAskAI({
+                        label: g.title,
+                        exchanges: is.examples.slice(0, 1),
+                        note: `Security finding: ${is.title} (${is.rule}, ${is.severity}) at ${location(is)} ${is.where ?? ''}\nEvidence: ${is.evidence}`,
+                      })
+                    }
+                  >
+                    Ask AI
+                  </button>
                   {is.suppressed ? (
                     <button className="btn small" onClick={() => onSuppress(is, null)}>
                       Unsuppress

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"proxyscope/internal/config"
 	"proxyscope/internal/repeater"
 	"proxyscope/internal/rules"
 	"proxyscope/internal/scripts"
@@ -36,7 +37,7 @@ func newTestServer(t *testing.T) (*httptest.Server, *store.Manager) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{Mgr: mgr, Rec: rec, Hub: hub, Rules: rs, Scripts: sc, Repeater: repeater.New(rec, 1<<20, false)}
+	s := &Server{Cfg: &config.Config{UIListen: "127.0.0.1:1"}, Mgr: mgr, Rec: rec, Hub: hub, Rules: rs, Scripts: sc, Repeater: repeater.New(rec, 1<<20, false)}
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(func() { ts.Close(); rec.Close(); mgr.Close() })
 	return ts, mgr

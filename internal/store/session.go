@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -20,7 +23,6 @@ import (
 type Session struct {
 	ID      string
 	Path    string
-	Live    bool
 	Created time.Time
 
 	f     *os.File
@@ -38,9 +40,9 @@ type Session struct {
 	marksErr error           // sidecar could not be read; writes are refused
 }
 
-func newSession(id, path string, f *os.File, flags uint16, live bool) *Session {
+func newSession(id, path string, f *os.File, flags uint16) *Session {
 	return &Session{
-		ID: id, Path: path, Live: live, Created: time.Now(),
+		ID: id, Path: path, Created: time.Now(),
 		f: f, flags: flags,
 		idx: map[uint64]int{}, offsets: map[uint64]int64{}, frameRecs: map[uint64][]int64{},
 		marks: map[uint64]Mark{},
@@ -53,7 +55,7 @@ func OpenSession(id, path string) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := newSession(id, path, f, 0, false)
+	s := newSession(id, path, f, 0)
 	if st, err := f.Stat(); err == nil {
 		s.Created = st.ModTime()
 	}
@@ -150,6 +152,17 @@ func (s *Session) Count() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.list)
+}
+
+// IDsFrom returns the exchange IDs from position n on, in capture order.
+func (s *Session) IDsFrom(n int) []uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]uint64, 0, max(len(s.list)-n, 0))
+	for i := n; i < len(s.list); i++ {
+		out = append(out, s.list[i].ID)
+	}
+	return out
 }
 
 // Size returns the indexed file size in bytes.
@@ -301,13 +314,26 @@ func (s *Session) List(f Filter) []capture.Summary {
 	s.mu.RUnlock()
 
 	out := make([]capture.Summary, 0, len(cands))
-	for _, c := range cands {
-		if c.needBody && !s.bodyContains(c.su.ID, &f) {
-			continue
+	// Bodies are read and searched in parallel, a chunk at a time so that Limit can stop early.
+	workers := runtime.GOMAXPROCS(0)
+	for chunk := range slices.Chunk(cands, 32*workers) {
+		hit := make([]bool, len(chunk))
+		var wg sync.WaitGroup
+		for w := range workers {
+			wg.Go(func() {
+				for i := w; i < len(chunk); i += workers {
+					hit[i] = !chunk[i].needBody || s.bodyContains(chunk[i].su.ID, &f)
+				}
+			})
 		}
-		out = append(out, c.su)
-		if f.Limit > 0 && len(out) >= f.Limit {
-			break
+		wg.Wait()
+		for i, c := range chunk {
+			if hit[i] {
+				out = append(out, c.su)
+				if f.Limit > 0 && len(out) >= f.Limit {
+					return out
+				}
+			}
 		}
 	}
 	return out
@@ -383,6 +409,7 @@ func (s *Session) Close() error { return s.f.Close() }
 // SessionInfo describes a capture file.
 type SessionInfo struct {
 	ID       string `json:"id"`
+	Name     string `json:"name,omitempty"` // user-given
 	Live     bool   `json:"live"`
 	Size     int64  `json:"size"`
 	Modified int64  `json:"modified"`
@@ -428,25 +455,6 @@ func (m *Manager) NewFile(prefix string) (string, *Writer, *os.File, error) {
 	}
 }
 
-// StartLive creates a new live session and returns it with its writer.
-func (m *Manager) StartLive() (*Session, *Writer, error) {
-	name, w, f, err := m.NewFile("capture")
-	if err != nil {
-		return nil, nil, err
-	}
-	s := newSession(name, filepath.Join(m.dir, name), f, flagZstd, true)
-	s.size = headerSize
-	m.mu.Lock()
-	if m.live != nil {
-		// Its writer closed the shared file handle; the next Get reopens it read-only.
-		delete(m.open, m.live.ID)
-	}
-	m.live = s
-	m.open[name] = s
-	m.mu.Unlock()
-	return s, w, nil
-}
-
 // Live returns the current live session.
 func (m *Manager) Live() *Session {
 	m.mu.Lock()
@@ -489,6 +497,10 @@ func (m *Manager) List() ([]SessionInfo, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	st, err := m.loadState()
+	if err != nil {
+		slog.Warn("session names could not be read", "err", err)
+	}
 	var out []SessionInfo
 	for _, e := range entries {
 		if e.IsDir() || !validName(e.Name()) {
@@ -498,7 +510,7 @@ func (m *Manager) List() ([]SessionInfo, error) {
 		if err != nil {
 			continue
 		}
-		si := SessionInfo{ID: e.Name(), Size: info.Size(), Modified: info.ModTime().UnixMilli(), Count: -1}
+		si := SessionInfo{ID: e.Name(), Name: st.Names[e.Name()], Size: info.Size(), Modified: info.ModTime().UnixMilli(), Count: -1}
 		if s, ok := m.open[e.Name()]; ok {
 			si.Count = s.Count()
 			si.Live = s == m.live
@@ -523,18 +535,33 @@ func (m *Manager) Delete(id string) error {
 		if s == m.live {
 			return errors.New("cannot delete the live capture")
 		}
+	}
+	path := filepath.Join(m.dir, id)
+	if f, err := os.OpenFile(path, os.O_RDWR, 0); err == nil {
+		err = tryLock(f)
+		f.Close()
+		if errors.Is(err, ErrInUse) {
+			return err
+		}
+	}
+	if s, ok := m.open[id]; ok {
 		s.Close()
 		delete(m.open, id)
 	}
-	path := filepath.Join(m.dir, id)
 	if err := os.Remove(path); err != nil {
 		return err
 	}
 	if err := os.Remove(MarksPath(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("capture deleted, but its highlights file could not be removed: %w", err)
 	}
+	if err := os.Remove(NotesPath(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("capture deleted, but its case notes file could not be removed: %w", err)
+	}
 	if err := os.Remove(FindingsPath(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("capture deleted, but its findings file could not be removed: %w", err)
+	}
+	if st, err := m.loadState(); err == nil && st.Names[id] != "" {
+		return m.updateState(func(st *sessionState) { delete(st.Names, id) })
 	}
 	return nil
 }
@@ -544,8 +571,12 @@ func (m *Manager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, s := range m.open {
-		if s != m.live {
-			s.Close()
-		}
+		s.Close()
 	}
+}
+
+// Match reports whether a summary fits the filter, without looking into bodies. Call Compile first.
+func (f *Filter) Match(s *capture.Summary) bool {
+	ok, text := f.matchSummary(s)
+	return ok && text
 }

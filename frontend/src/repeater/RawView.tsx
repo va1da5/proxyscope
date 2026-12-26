@@ -1,7 +1,10 @@
 import { Suspense, lazy, useCallback, useMemo, useRef, useState } from 'react'
 import { BodyViewer } from '../components/BodyViewer'
 import { formatBytes } from '../format'
-import { RAW_FRAC, clamp, useRepeaterLayout, useSplitDrag, DEFAULT_LAYOUT } from './layout'
+import { SplitHandle } from '../components/SplitHandle'
+import { tabKeys } from '../components/tabKeys'
+import { useDismiss } from '../components/useDismiss'
+import { RAW_FRAC, useRepeaterLayout, DEFAULT_LAYOUT } from './layout'
 import { decodeBytes, showLineEndings } from './raw'
 import { repeaterStore } from './store'
 import type { Tab } from './store'
@@ -37,7 +40,9 @@ export function RawView({ tab, onOpenExchange }: Props) {
   const raw = tab.raw
   const [layout, setLayout] = useRepeaterLayout()
   const splitRef = useRef<HTMLDivElement>(null)
-  const drag = useSplitDrag(splitRef, ({ x, width }) => setLayout({ rawFrac: clamp(x / width, RAW_FRAC.min, RAW_FRAC.max) }))
+  const [moreOpen, setMoreOpen] = useState(false)
+  const moreRef = useRef<HTMLDetailsElement>(null)
+  useDismiss(moreRef, moreOpen, () => setMoreOpen(false))
   const send = useCallback(() => repeaterStore.sendRaw(tab.id), [tab.id])
   const setText = useCallback((text: string) => repeaterStore.patchRaw(tab.id, { text }), [tab.id])
   const set = (patch: Partial<typeof raw>) => repeaterStore.patchRaw(tab.id, patch)
@@ -94,7 +99,7 @@ export function RawView({ tab, onOpenExchange }: Props) {
           <input type="checkbox" checked={raw.record} onChange={(e) => set({ record: e.target.checked })} />
           Record
         </label>
-        <details className="raw-more">
+        <details className="raw-more" ref={moreRef} open={moreOpen} onToggle={(e) => setMoreOpen(e.currentTarget.open)}>
           <summary>More</summary>
           <div className="raw-more-body ctx-menu">
             <label className="check" title="Do not verify the server certificate">
@@ -138,14 +143,14 @@ export function RawView({ tab, onOpenExchange }: Props) {
             </Suspense>
           </div>
         </div>
-        <div
-          className="split-handle vertical"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize request and response"
-          title="Drag to resize · double-click to reset"
-          onPointerDown={drag}
-          onDoubleClick={() => setLayout({ rawFrac: DEFAULT_LAYOUT.rawFrac })}
+        <SplitHandle
+          orientation="vertical"
+          label="Resize request and response"
+          container={splitRef}
+          value={layout.rawFrac}
+          range={RAW_FRAC}
+          initial={DEFAULT_LAYOUT.rawFrac}
+          onChange={(rawFrac) => setLayout({ rawFrac })}
         />
         <div className="raw-pane">
           <ResponsePane tab={tab} attempt={attempt} onOpenExchange={onOpenExchange} />
@@ -233,7 +238,7 @@ function ResponsePane({ tab, attempt, onOpenExchange }: { tab: Tab; attempt?: Ra
         ) : null}
       </div>
       {r.error && <div className="notice err raw-notice">{r.error}</div>}
-      <div className="tabs" role="tablist">
+      <div className="tabs" role="tablist" aria-label="Response view" onKeyDown={tabKeys}>
         {(['response', 'raw', 'sent'] as View[]).map((v) => (
           <button key={v} role="tab" aria-selected={view === v} className={view === v ? 'on' : ''} onClick={() => setView(v)}>
             {v === 'response' ? 'Response' : v === 'raw' ? 'Raw response' : 'Sent bytes'}

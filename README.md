@@ -42,6 +42,19 @@ machines.
   and marked truncated beyond that
 - Captures are written in the background to append-only, zstd-compressed `.pxc` files in
   `data/captures`. A crash loses at most the record that was being written
+- Sessions continue: ProxyScope resumes the last capture when it starts (`-new` starts a fresh
+  one). **Capture → Sessions…** names, resumes and deletes captures in bulk
+- Analytics: domains, site tree, parameters, MIME types and technologies (servers, frameworks,
+  libraries, API styles, databases, third-party services, sign-in methods). Each exchange is
+  analysed once, in the background, and the result is kept in `<capture>.pxc.index`, so
+  reopening a large capture is quick
+- Dead links: URLs that captured pages, scripts, stylesheets and JSON mention but nobody
+  visited show in the site tree. **Check links…** requests them (at most 10 per second, only on
+  captured or in-scope hosts, without your cookies) and reports the broken ones with the pages
+  that mention them, exportable as CSV
+- An AI assistant that can use ProxyScope for you, also autonomously. See [AI assistant](#ai-assistant)
+- A scratchpad for your own scripts in any language, which run on your machine and extend what you and the AI can do. See
+  [Scratchpad](#scratchpad)
 - The GUI has a virtualized exchange list that sorts by any column, filters (URL/tag text, host, method, status,
   type), server-side body search, and a detail view with pretty-printed JSON/XML, hex
   view, image preview, decoded gzip/br/zstd/deflate bodies, a WebSocket message view,
@@ -187,6 +200,108 @@ scan** (which asks for confirmation and lists the targets) or pass `-active` to
 }
 ```
 
+## Artifacts
+
+The **Artifacts** tab collects values from the captured traffic that are useful for testing other parts of an
+application: usernames, passwords, emails, IDs, tokens, session cookies, API keys, phone numbers, card numbers,
+IBANs, identity numbers, birth dates, locations and IP addresses. Each one shows the field and host it comes from and links to the latest exchange that contains it. Filter by kind or text, copy a
+value, add your own, or remove one for good.
+
+- **Patterns** opens the regular expressions that find them. Turn predefined ones off, or add your own for
+  things like order numbers; the AI assistant can create patterns too. They apply to all sessions, and a
+  change searches the open session again.
+- Card numbers and IBANs are kept only if their checksum is right.
+- In the artifact list the AI sees usernames, emails and IDs, but only the length of passwords, tokens, card numbers, IBANs and identity numbers unless you share secrets
+  with it. It can still use them by writing `{{artifact:12}}` in a request or script: ProxyScope puts the value in
+  when it sends. The approval names the artifacts, and warns and always asks when a secret would go to a host where it was never seen, or
+  over plain HTTP when it was only seen over HTTPS.
+- WebSocket messages are not searched, only the request that opens the connection.
+- Artifacts are saved, unencrypted like the capture itself, in `<capture>.artifacts.json` and deleted with it.
+
+## AI assistant
+
+The **AI** tab connects to any service with an OpenAI-compatible API (hosted, or local such as
+Ollama or LM Studio): enter the base URL, a key if needed, and pick a model that supports tool
+calls. Ask questions, or ask it to do things. Right-click requests and choose **Ask AI…**, or use
+**Ask AI** on a security finding, to attach them. The settings hide once a model is chosen; the
+**Settings** button opens them again.
+
+- **Agents**: a coordinator talks to you and asks specialists: Traffic, Security, Repeater, Analytics,
+  Scripting and Proxy control. Each has only the tools of its area and a context of its own, and reports back a short
+  answer, so raw traffic stays out of the main chat. The panel on the right shows who is working, who
+  waits for you and who is no longer in use; click an agent to see its task, steps and answer.
+- **Autonomous tasks**: tick **Work autonomously**, describe the goal and press **Start task**. The AI plans, acts, checks the
+  result and goes on until it reports the task as finished. You decide two things in advance: a token budget, after which it
+  sums up and asks whether to go on, and which risky actions it may do without asking. All others still wait for you.
+  It asks you when only you can decide, and its record of the progress is shown above the input. The browser notifies you
+  when it needs you or is done. When the provider is briefly unavailable, it tries again. A task ends when ProxyScope stops.
+- **Plans**: before asking more than two specialists for one question, the coordinator shows its plan and
+  the expected tokens. Start it, say what to change, or refuse.
+- **Artifacts**: agents look up captured usernames, IDs, tokens and so on (see [Artifacts](#artifacts)), record
+  their own, create patterns, and use a value by writing `{{artifact:12}}` in a request or script.
+- **Case notes**: agents record confirmed facts with their `#IDs`, and later questions build on them. Read,
+  edit and add notes in the same panel. They are saved next to the capture. New notes, also yours, reach
+  agents that are already working. A note marked **important** must be followed up by the coordinator, or it
+  says why not; if it does neither after one reminder, the chat shows you the open note.
+- **Chats**: every chat is saved and continues after a restart; the last one opens by itself. **Chats** in the
+  side panel lists them to open or delete. **New chat** starts fresh and keeps the old one. Under each question,
+  **Leave out** takes it and its answer out of what the AI gets (you can put it back), and **Branch from
+  here** copies the chat up to that answer into a new one, to try another direction.
+- **Purpose**: choose a preset (security tester, API debugger, performance analyst, API documenter)
+  or write your own instructions. They are added to built-in safety rules, which you can read in the
+  settings and which always apply.
+- **Capabilities**: every kind of action has its own switch. Reading, highlighting and passive
+  scans are on. Risky actions (sending requests, active scans, changing settings, deciding held
+  requests, deleting…) are marked, start off, and when on wait for your approval each time unless
+  you choose *Allow for this chat*. The list in the settings is complete and shows which agents
+  have each action.
+- **Scripts**: the assistant can write and run [repeater scripts](#repeater-scripts) and read their output.
+  Every run needs your approval: you see the whole script, the hosts it may contact and the most requests
+  it may send, and ProxyScope enforces both. Scripts run in your open ProxyScope tab, where you can watch
+  them under **Repeater**; without an open tab they don't run.
+- **Privacy**: what the assistant reads goes to the provider. Passwords, tokens and cookies are
+  masked first, on a best-effort basis: common names and formats are recognized, other private
+  data is not. Use a local model for traffic that must not leave your machine.
+- **Untrusted traffic**: a captured page can contain text written to mislead the assistant. Read
+  what an action does before approving it, and be careful with *Allow for this chat*.
+- **Tokens**: three limits, all adjustable: per chat (200,000), per question for all agents together
+  (150,000; near it they answer with what they have), and the working budget of each agent (16,000).
+  Everything an agent keeps in mind is paid for again with each of its steps, which is why the budget is
+  far below what models can take.
+- **Context**: each agent sees how full its working budget is. It removes results it finds
+  irrelevant or no longer needs, and earlier turns after a change of topic, keeping its own notes.
+  If the budget still gets 80% full, the oldest results are dropped. The chat shows every removal
+  and keeps the full text. The window size comes from the provider if it reports one, otherwise from the
+  settings, or 32,000 tokens. Set it for local servers: some, like Ollama, silently cut what doesn't fit.
+- **Audit log**: every message sent to and received from the provider, every request, your approvals
+  and every settings change are appended to `data/ai-audit.jsonl`. **AI → Audit log** searches and
+  filters it, shows records in full and downloads the file. If the log can't be written, the assistant
+  stops. The log holds what was sent, so captured data too, and secrets if masking is off. It is not
+  rotated, and anyone who can write to the file can change it.
+- Saved chats are plain files in `data/ai-chats` (readable only by you) and can hold captured data. Deleting a
+  chat doesn't remove its records from the audit log. *Allow for this chat* ends when the chat is closed or
+  ProxyScope stops.
+- The API key is stored in plain text in `data/settings.json` (readable only by you). It is never
+  sent to the browser, and is forgotten when you change to another provider.
+
+## Scratchpad
+
+The **Scratchpad** tab holds scripts that run on your machine, in any language you have installed: the first line names
+it (`#!/usr/bin/env bash`, `python3`, `node`…). They have full access to the shell and to ProxyScope's API.
+
+- Every script has a workspace directory of its own, where it starts and where its files stay between runs. The tab shows
+  them as a tree next to the script and edits them in tabs, also side by side, with syntax highlighting.
+- Python scripts get a virtual environment there. Packages declared in the script (PEP 723) are installed with `uv`, or
+  `pip` without it.
+- Scripts take parameters, and can run on a schedule or when matching traffic is captured.
+- The AI can write, run and delete scripts, each behind a switch that starts off, and with your approval. Offer a script to it as a
+  tool and it uses it like its built-in abilities.
+
+The full [manual](internal/scratch/MANUAL.md) is also in the tab, and the AI reads the same one.
+
+**Scripts are not sandboxed**: they can do whatever you can. The scratchpad turns itself off when `-ui` is reachable from other
+machines. Other users of the same machine can reach the UI, so start ProxyScope with `-scratchpad=false` on shared machines.
+
 ## Security scanning in CI
 
 `proxyscope scan` runs the same rules on a capture file or a HAR (for example one recorded
@@ -318,9 +433,11 @@ exchange. See `modules/examples/` for complete modules.
 | ---------------------------- | ---------------- | --------------------------------------------------------------------------------------- |
 | `-listen`                    | `:8080`          | proxy address                                                                           |
 | `-ui`                        | `127.0.0.1:8081` | UI/API address (no auth — keep it on localhost)                                         |
+| `-new`                       | `false`          | start a new capture instead of continuing the last one                                  |
 | `-data`                      | `./data`         | captures, CA, modules, compilation cache                                                |
 | `-modules`                   | `<data>/modules` | module directory                                                                        |
 | `-max-body`                  | `10MiB`          | per-body capture cap                                                                    |
+| `-scratchpad`                | `true`           | allow scripts that run on this machine (always off when `-ui` isn't local)              |
 | `-mitm`                      | `true`           | TLS interception                                                                        |
 | `-mitm-allow` / `-mitm-deny` |                  | comma-separated host globs, e.g. `*.example.com`                                        |
 | `-upstream-insecure`         | `false`          | skip upstream certificate verification                                                  |
@@ -349,7 +466,7 @@ make bench             # proxied round-trip benchmark
 make dev-ui            # Vite dev server with hot reload, proxies /api to :8081
 ```
 
-Layout: `cmd/proxyscope` (main), `internal/{proxy,ca,capture,store,module,abi,wire,har,api,webui}`,
+Layout: `cmd/proxyscope` (main), `internal/{proxy,ca,capture,store,analytics,ai,scratch,module,abi,wire,har,api,webui}`,
 `sdk/` (module SDK), `modules/examples/`, `frontend/` (React + TypeScript + Vite).
 
 ## Legal disclaimer

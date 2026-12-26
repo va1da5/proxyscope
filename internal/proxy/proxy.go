@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"path"
 	"strconv"
@@ -308,6 +309,36 @@ func (p *Proxy) recordFailure(pc *peekConn, target, msg string) {
 	p.rec.Submit(ex)
 }
 
+// isLocal reports whether a client is on this machine. Others may use the proxy, but not to reach ProxyScope's
+// own API, which shows all captured traffic and can run programs. The API wants the X-ProxyScope header for
+// every change, so that is removed as well, should a request get there in a way that isn't recognized.
+func isLocal(addr string) bool {
+	a, err := netip.ParseAddrPort(addr)
+	return err == nil && a.Addr().Unmap().IsLoopback()
+}
+
+// toUI reports whether a request is for ProxyScope's own API. While only this machine can reach the UI, the API
+// itself refuses all other host names, also those that resolve to this machine.
+func (p *Proxy) toUI(u *url.URL) bool {
+	_, port, _ := net.SplitHostPort(p.cfg.UIListen)
+	ui, _ := strconv.Atoi(port)
+	to, err := strconv.Atoi(u.Port()) // as numbers: 08081 is the same port
+	if err != nil {
+		to = 80
+	}
+	host := strings.ToLower(u.Hostname())
+	ip := net.ParseIP(host)
+	return to == ui && (host == "localhost" || strings.HasSuffix(host, ".localhost") || ip != nil && (ip.IsLoopback() || ip.IsUnspecified()))
+}
+
+// isUI reports whether an outgoing connection leads to ProxyScope's own API.
+func (p *Proxy) isUI(up net.Conn) bool {
+	_, port, _ := net.SplitHostPort(p.cfg.UIListen)
+	to, ok := up.RemoteAddr().(*net.TCPAddr)
+	from, _ := up.LocalAddr().(*net.TCPAddr)
+	return ok && strconv.Itoa(to.Port) == port && (to.IP.IsLoopback() || from != nil && from.IP.Equal(to.IP))
+}
+
 // tunnel copies bytes opaquely between the client and target. When record
 // is false the connection is not captured at all (out of scope).
 func (p *Proxy) tunnel(pc *peekConn, target string, record bool) {
@@ -325,6 +356,11 @@ func (p *Proxy) tunnel(pc *peekConn, target string, record bool) {
 			ex.ID = p.rec.NextID()
 			p.rec.Submit(ex)
 		}
+		return
+	}
+	if !isLocal(ex.ClientAddr) && p.isUI(up) { // see isLocal
+		up.Close()
+		pc.Close()
 		return
 	}
 	if record {
@@ -477,6 +513,10 @@ func headerHasToken(h http.Header, name, token string) bool {
 }
 
 func (p *Proxy) handleExchange(w http.ResponseWriter, r *http.Request, tlsInfo capture.TLSInfo, clientAddr string) {
+	if !isLocal(clientAddr) && p.toUI(r.URL) { // see isLocal
+		http.Error(w, "ProxyScope's own interface can't be used through the proxy from another machine", http.StatusForbidden)
+		return
+	}
 	ex := &capture.Exchange{
 		ID: p.rec.NextID(), Kind: capture.KindHTTP, StartedAt: time.Now(),
 		ClientAddr: clientAddr, TLS: tlsInfo,
@@ -484,6 +524,9 @@ func (p *Proxy) handleExchange(w http.ResponseWriter, r *http.Request, tlsInfo c
 	st := &exState{ex: ex, p: p}
 	r.Header.Del("Proxy-Connection")
 	r.Header.Del("Proxy-Authorization")
+	if !isLocal(clientAddr) {
+		r.Header.Del("X-ProxyScope") // see isLocal
+	}
 	r.RequestURI = ""
 
 	if isWebSocket(r) {
